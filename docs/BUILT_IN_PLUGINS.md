@@ -440,9 +440,10 @@ code and a message. The ones seen most often:
 | `title_field_is_heading` | A search used `title:` with a number; `title:` matches headings, and `within` is the way to limit a search to a Title |
 | `scope_scan_partial` | A `within` search checked 200 hits and the query has more; the in-scope count is not complete |
 | `no_match_in_scope` | The query matches elsewhere in the code but not inside the `within` scope |
+| `scope_text_has_terms` | A `within` search of one section found nothing, but the section's text has the query's words (the publisher's search can miss them); read the section |
 | `scope_unplaced_hits` | PDF documents and nodes outside the outline were left out of a `within` search |
 | `section_unavailable` | One section of a batch could not be fetched |
-| `section_text_in_parts` | The section is a heading with no text; `parts` lists the sections numbered under it, which hold the text |
+| `section_text_in_parts` | The section is a heading with no text of its own (a history note at most); `parts` lists the sections numbered under it, which hold the text |
 | `multiple_definitions` | The term is defined in more than one place |
 | `no_definition_found` | No definition node matched the term |
 | `no_references_found` | Nothing else in the code cites the section; a general penalty provision may still cover it |

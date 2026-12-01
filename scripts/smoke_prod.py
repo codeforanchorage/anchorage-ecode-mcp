@@ -623,6 +623,32 @@ except Exception as e:
     check("get_section: a heading section lists the sections under it",
           False, repr(e))
 
+# The same when the heading carries a history note and nothing else.
+try:
+    r = call_tool("get_section", {"guid": "23.70.703"})
+    sc = structured_of(r) or {}
+    refs = [p.get("ref") for p in sc.get("parts") or []]
+    check("get_section: a heading with only a history note lists its parts",
+          len(refs) >= 2 and bool(sc.get("history")), f"parts={refs}")
+except Exception as e:
+    check("get_section: a heading with only a history note lists its parts",
+          False, repr(e))
+
+# A search limited to one section that finds nothing there is checked
+# against the section's own text (a defined term escapes a phrase search).
+try:
+    r = call_tool("search_code", {"query": '"private interest"',
+                                  "within": "1.15.180"})
+    sc = structured_of(r) or {}
+    ok, why = conforms("ecode__search_code", sc)
+    codes = [c["code"] for c in sc.get("caveats") or []]
+    check("search_code: words the search missed in a section are reported",
+          ok and (bool(sc.get("rows")) or "scope_text_has_terms" in codes),
+          why or f"caveats={codes}")
+except Exception as e:
+    check("search_code: words the search missed in a section are reported",
+          False, repr(e))
+
 # A section longer than one response shows its history note up front.
 try:
     # The Title 21 definitions: far longer than one response.

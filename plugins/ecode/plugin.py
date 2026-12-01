@@ -414,6 +414,16 @@ CAVEAT_TITLE_FIELD_IS_HEADING = "title_field_is_heading"
 CAVEAT_WILDCARD_IN_QUOTES = "wildcard_in_quotes"
 CAVEAT_SCOPE_SCAN_PARTIAL = "scope_scan_partial"
 CAVEAT_NO_MATCH_IN_SCOPE = "no_match_in_scope"
+CAVEAT_SCOPE_TEXT_HAS_TERMS = "scope_text_has_terms"
+# One term of a search query: an optional field ("title:"), then a quoted
+# phrase or a bare word. Used only to look for the query's own words in
+# the text of a section the search found nothing in.
+QUERY_TERM_RE = re.compile(
+    r'(?P<neg>-)?(?:(?P<field>[A-Za-z]+):)?'
+    r'(?:"(?P<phrase>[^"]*)"|(?P<word>[^\s()"]+))'
+)
+QUERY_WORD_RE = re.compile(r"[\w$%]+(?:[.'/-][\w$%]+)*")
+SCOPE_TERMS_SHOWN = 5
 CAVEAT_SCOPE_UNPLACED_HITS = "scope_unplaced_hits"
 CAVEAT_SECTION_UNAVAILABLE = "section_unavailable"
 CAVEAT_DUPLICATE_REQUESTS = "duplicate_requests_merged"
@@ -1991,7 +2001,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.21.0"
+    plugin_version = "1.21.1"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -3152,6 +3162,19 @@ class EcodePlugin(MCPPlugin):
             logger.warning("could not list the parts of %s: %s", number, e)
             return []
 
+    @staticmethod
+    def _without_history_note(data: Dict[str, Any]) -> Dict[str, Any]:
+        """`data` with the history note that closes its own content taken
+        off (a copy; the note of a child is left alone)."""
+        content = data.get("content")
+        if not isinstance(content, str):
+            return data
+        stripped = content.strip()
+        note = HISTORY_NOTE_RE.search(stripped)
+        if not note:
+            return data
+        return {**data, "content": stripped[: note.start()]}
+
     async def _with_parts(self, data: Any) -> Any:
         """`data` with the sections numbered under it, when it is a section
         with no text of its own."""
@@ -3159,14 +3182,16 @@ class EcodePlugin(MCPPlugin):
             not isinstance(data, dict)
             or data.get("pdf")
             or data.get("attachments")
-            # The API gives a heading's own title as its content, which
-            # the rendering drops; anything longer is text.
-            or self._content_chars(data)
-            > len(data.get("title") or "") + 2
         ):
             return data
+        # A heading may still carry a history note; that is not its text.
+        probe = self._without_history_note(data)
+        # The API gives a heading's own title as its content, which the
+        # rendering drops; anything longer is text.
+        if self._content_chars(probe) > len(data.get("title") or "") + 2:
+            return data
         body = self._render_content_node(
-            data,
+            probe,
             depth=0,
             budget=[self._UNCAPPED],
             heading_shown=True,
@@ -3812,6 +3837,7 @@ class EcodePlugin(MCPPlugin):
         return {
             "guid": guid,
             "display": display,
+            "kind": found[0].get("type") or "",
             "in_scope": in_scope,
             "all_guids": all_guids,
             "by_number": by_number,
@@ -3877,7 +3903,106 @@ class EcodePlugin(MCPPlugin):
             text, structured = await self._zero_result_followups(
                 query, text, structured, scope=scope
             )
+        if not structured.get("rows") and scope.get("kind") == "section":
+            text = await self._note_terms_in_scope_text(
+                query, scope, text, structured
+            )
         return text, structured
+
+    @staticmethod
+    def _query_term_patterns(query: str) -> List[tuple]:
+        """(term as written, pattern for it in running text) for each
+        positive full-text term of a search query. Operators, excluded
+        terms and field terms (title: matches headings) are left out."""
+        out: List[tuple] = []
+        seen: Set[str] = set()
+        negate_next = False
+        for found in QUERY_TERM_RE.finditer(query or ""):
+            word = found.group("word")
+            if word is not None and word.upper() in ("AND", "OR", "NOT"):
+                negate_next = word.upper() == "NOT"
+                continue
+            negated = negate_next or bool(found.group("neg"))
+            negate_next = False
+            if (
+                negated
+                or found.group("field")
+                or (word is not None and word.startswith("~"))
+            ):
+                continue
+            raw = found.group("phrase") if word is None else word.lstrip("+")
+            prefix = word is not None and raw.endswith("*")
+            words = QUERY_WORD_RE.findall(raw)
+            if not words or sum(len(w) for w in words) < 2:
+                continue
+            shown = '"' + " ".join(words) + '"' + ("*" if prefix else "")
+            if shown.lower() in seen:
+                continue
+            seen.add(shown.lower())
+            body = r"\W+".join(re.escape(w) for w in words)
+            tail = r"\w*" if prefix else r"(?!\w)"
+            out.append(
+                (shown, re.compile(r"(?<!\w)" + body + tail, re.IGNORECASE))
+            )
+        return out
+
+    async def _note_terms_in_scope_text(
+        self,
+        query: str,
+        scope: Dict[str, Any],
+        text: str,
+        structured: Dict[str, Any],
+    ) -> str:
+        """A search limited to ONE section found nothing in it: read the
+        section and say so if its text has the query's words after all.
+
+        The publisher's search does not match a phrase against a defined
+        term printed in quotation marks, so a definitions section can hold
+        the very words the search missed. One read, and never an error:
+        a failure leaves the result as it was."""
+        patterns = self._query_term_patterns(query)
+        if not patterns:
+            return text
+        try:
+            data = await self._get_recent_json(
+                self._cust_path(
+                    f"/code/content/{quote(scope['guid'], safe='')}"
+                )
+            )
+            body = self._render_content_node(
+                data,
+                depth=0,
+                budget=[self._UNCAPPED],
+                heading_shown=True,
+                notes={"inferred": 0, "uncertain": 0},
+            )
+        except (EcodeAPIError, ToolInputError) as e:
+            logger.warning(
+                "could not read %s to check a scoped search: %s",
+                scope.get("guid"),
+                e,
+            )
+            return text
+        present = [
+            shown for shown, pattern in patterns if pattern.search(body)
+        ]
+        if not present:
+            return text
+        listed = ", ".join(present[:SCOPE_TERMS_SHOWN])
+        if len(present) > SCOPE_TERMS_SHOWN:
+            listed += f" and {len(present) - SCOPE_TERMS_SHOWN} more"
+        display = scope["display"]
+        return self._append_note(
+            text,
+            structured,
+            CAVEAT_SCOPE_TEXT_HAS_TERMS,
+            f"The search returned no hit in {display}, but the text of "
+            f"{display} does contain {listed}. The publisher's search can "
+            "miss a section's own words -- a phrase is not matched against "
+            "a defined term printed in quotation marks -- so do not treat "
+            "this as absent: read it with get_section (guid "
+            f"{scope['guid']}).",
+        )
 
     async def _scan_hits(self, query: str, page: int) -> tuple:
         """(hits, the query's total or None, upstream page count) for one
@@ -3980,8 +4105,8 @@ class EcodePlugin(MCPPlugin):
                     f"None of the {len(hits)} hit(s) checked for this "
                     f"query is in {display}. The query does match "
                     "elsewhere in the code -- search again without "
-                    "`within` to see where -- so this says only that "
-                    f"{display} does not contain it"
+                    "`within` to see where -- so this says only that the "
+                    f"search found none of it in {display}"
                     + (
                         "."
                         if not more_after
