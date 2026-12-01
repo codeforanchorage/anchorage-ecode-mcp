@@ -17,14 +17,23 @@ from plugins.ecode.config_schema import EcodePluginConfig
 from plugins.ecode.plugin import (
     CAVEAT_NO_MATCH_IN_CODE,
     CAVEAT_NO_MATCH_IN_SCOPE,
+    CAVEAT_SCOPE_SCAN_PARTIAL,
     CAVEAT_SCOPE_TEXT_HAS_TERMS,
     CAVEAT_SECTION_TEXT_IN_PARTS,
+    SCOPE_SCAN_PAGES,
     SEARCH_OUTPUT_SCHEMA,
     SECTION_OUTPUT_SCHEMA,
     EcodePlugin,
 )
 from tests import test_ecode_heading_sections as headings
-from tests.test_ecode_scoped_search import CONFIG, TOC, ZONING, _json
+from tests.test_ecode_scoped_search import (
+    CONFIG,
+    TOC,
+    ZONING,
+    _hit,
+    _json,
+    _node,
+)
 
 DEFINITIONS = {
     "id": "s904010",
@@ -44,17 +53,19 @@ DEFINITIONS = {
 }
 
 
-def _plugin(hits, content=DEFINITIONS, content_status=200):
+def _plugin(hits, content=DEFINITIONS, content_status=200, toc=TOC,
+            max_pages=1):
     calls = []
 
     async def fake_get(path, params=None, **_kw):
         calls.append(path)
         if path.endswith("/code/toc"):
-            return _json(TOC)
+            return _json(toc)
         if path.endswith("/search"):
             return _json({
                 "results": hits, "query": params["query"], "page": "0",
-                "maxPages": 1, "totalResultCount": len(hits),
+                "maxPages": max_pages,
+                "totalResultCount": len(hits) * max_pages,
             })
         if "/code/content/" in path:
             return _json(content if content_status == 200
@@ -155,6 +166,109 @@ class TestSectionScopeTextCheck:
 
         assert len(sc["rows"]) == 1
         assert not any("/code/content/" in c for c in p.calls)
+
+    @pytest.mark.asyncio
+    async def test_common_words_are_not_reported(self):
+        sc, _ = await _search(
+            _plugin([ZONING]), "is a zebra allowed for the person")
+
+        message = sc["caveats"][-1]["message"]
+        assert sc["caveats"][-1]["code"] == CAVEAT_SCOPE_TEXT_HAS_TERMS
+        assert 'does contain "person".' in message
+        for word in ('"is"', '"for"', '"the"'):
+            assert word not in message
+
+    @pytest.mark.asyncio
+    async def test_only_common_words_found_adds_nothing(self):
+        sc, _ = await _search(_plugin([ZONING]), 'zebra for the who "a" "The"')
+
+        assert _codes(sc) == [CAVEAT_NO_MATCH_IN_SCOPE]
+
+    @pytest.mark.asyncio
+    async def test_a_common_word_inside_a_phrase_is_kept(self):
+        sc, _ = await _search(_plugin([ZONING]), '"for hire"')
+
+        assert 'does contain "for hire".' in sc["caveats"][-1]["message"]
+
+    @pytest.mark.asyncio
+    async def test_terms_the_text_lacks_are_named(self):
+        sc, _ = await _search(_plugin([]), '"motor carrier" AND zebra')
+
+        message = sc["caveats"][-1]["message"]
+        assert 'does contain "motor carrier".' in message
+        assert 'It does not contain "zebra"' in message
+        assert "Do not treat the words found as absent" in message
+
+    @pytest.mark.asyncio
+    async def test_a_wildcard_inside_a_word_is_not_looked_for(self):
+        sc, _ = await _search(_plugin([ZONING]), "fr*t OR c?rrier")
+
+        assert _codes(sc) == [CAVEAT_NO_MATCH_IN_SCOPE]
+
+    @pytest.mark.asyncio
+    async def test_a_partial_scan_is_not_blamed_on_the_search(self):
+        p = _plugin([ZONING], max_pages=SCOPE_SCAN_PAGES + 1)
+        sc, _ = await _search(p, "freight")
+
+        assert CAVEAT_SCOPE_SCAN_PARTIAL in _codes(sc)
+        message = sc["caveats"][-1]["message"]
+        assert sc["caveats"][-1]["code"] == CAVEAT_SCOPE_TEXT_HAS_TERMS
+        assert message.startswith("The hits checked so far include none")
+        assert "publisher's search" not in message
+        assert "get_section (guid s904010)" in message
+
+
+HEADING_TOC = {
+    **TOC,
+    "children": [
+        *TOC["children"],
+        _node("t23", "Title", "23", "Building Codes", "chapter", "Ttl 23", [
+            _node("ch2399", "Chapter", "23.99", "APPEALS", "article",
+                  "Ch 23.99", [
+                _node("h100", "Section", "§ 23.99.100", "Appeals."),
+                _node("p1", "Section", "§ 23.99.100.1", "Filing."),
+                _node("p2", "Section", "§ 23.99.100.2", "Hearing."),
+                _node("s200", "Section", "§ 23.99.200", "Fees."),
+            ]),
+        ]),
+    ],
+}
+
+
+class TestScopeOfAHeadingSection:
+    """A heading section's text sits in the sections numbered under it,
+    which the outline lists beside it."""
+
+    @pytest.mark.asyncio
+    async def test_a_search_within_a_heading_takes_in_its_parts(self):
+        hits = [
+            _hit("p2", "§ 23.99.100.2", "Hearing."),
+            _hit("s200", "§ 23.99.200", "Fees."),
+        ]
+        p = _plugin(hits, toc=HEADING_TOC)
+        sc, _ = await _search(p, "hearing", within="23.99.100")
+
+        assert [r["guid"] for r in sc["rows"]] == ["p2"]
+
+    @pytest.mark.asyncio
+    async def test_a_part_as_scope_does_not_take_in_its_siblings(self):
+        hits = [_hit("p2", "§ 23.99.100.2", "Hearing.")]
+        p = _plugin(hits, toc=HEADING_TOC, content_status=500)
+        sc, _ = await _search(p, "hearing", within="23.99.100.1")
+
+        assert sc["rows"] == []
+
+    @pytest.mark.asyncio
+    async def test_the_scope_is_named_without_a_doubled_full_stop(self):
+        p = _plugin([ZONING], content_status=500)
+        sc, text = await _search(p, "zebra")
+
+        message = sc["caveats"][0]["message"]
+        assert "Definitions. The query" in message
+        assert ".." not in message
+        p = _plugin([ZONING], content_status=500)
+        sc, _ = await _search(p, "zebra", within="s904010")
+        assert "Section 9.04.010 Definitions. " in sc["caveats"][0]["message"]
 
 
 class TestHeadingWithHistoryNote:

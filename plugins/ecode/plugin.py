@@ -424,6 +424,14 @@ QUERY_TERM_RE = re.compile(
 )
 QUERY_WORD_RE = re.compile(r"[\w$%]+(?:[.'/-][\w$%]+)*")
 SCOPE_TERMS_SHOWN = 5
+# Bare words too common for their presence in a section to mean anything.
+SCOPE_TEXT_STOP_WORDS = frozenset(
+    "a about all also an and any are as at be been but by can do does each "
+    "for from had has have how i if in into is it its may must no not of "
+    "on or other our per shall should so such than that the their then "
+    "there these they this those to under upon was we were what when "
+    "where which who will with would you your".split()
+)
 CAVEAT_SCOPE_UNPLACED_HITS = "scope_unplaced_hits"
 CAVEAT_SECTION_UNAVAILABLE = "section_unavailable"
 CAVEAT_DUPLICATE_REQUESTS = "duplicate_requests_merged"
@@ -2001,7 +2009,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.21.1"
+    plugin_version = "1.21.2"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -3825,15 +3833,27 @@ class EcodePlugin(MCPPlugin):
             )
         if not display:
             node = found[0]
+            label = (node.get("label") or "").strip()
+            number = " ".join((node.get("number") or "").split())
+            if label:
+                # "Section § 9.04.010" says it twice.
+                number = number.lstrip("§ ")
             display = " ".join(
                 part
-                for part in (
-                    (node.get("label") or "").strip(),
-                    (node.get("number") or "").strip(),
-                    (node.get("title") or "").strip(),
-                )
+                for part in (label, number, (node.get("title") or "").strip())
                 if part
             ) or f"guid {guid}"
+        # A heading's full stop reads as a doubled one at the end of a
+        # sentence about it.
+        display = display.rstrip(". ") or display
+        if found[0].get("type") == "section":
+            # A heading section's text is in the sections numbered under
+            # it ('N.1', 'N.2'), which the outline lists beside it, not
+            # inside it. A search within the heading takes them in.
+            for part in self._outline_parts(
+                toc, guid, found[0].get("number")
+            ):
+                in_scope.add(part["guid"])
         return {
             "guid": guid,
             "display": display,
@@ -3932,8 +3952,14 @@ class EcodePlugin(MCPPlugin):
                 continue
             raw = found.group("phrase") if word is None else word.lstrip("+")
             prefix = word is not None and raw.endswith("*")
+            if "?" in raw or "*" in raw.rstrip("*"):
+                # A wildcard inside a word: not something to look for here.
+                continue
             words = QUERY_WORD_RE.findall(raw)
             if not words or sum(len(w) for w in words) < 2:
+                continue
+            if len(words) == 1 and words[0].lower() in SCOPE_TEXT_STOP_WORDS:
+                # Nearly every section has these; finding one says nothing.
                 continue
             shown = '"' + " ".join(words) + '"' + ("*" if prefix else "")
             if shown.lower() in seen:
@@ -3988,20 +4014,45 @@ class EcodePlugin(MCPPlugin):
         ]
         if not present:
             return text
-        listed = ", ".join(present[:SCOPE_TERMS_SHOWN])
-        if len(present) > SCOPE_TERMS_SHOWN:
-            listed += f" and {len(present) - SCOPE_TERMS_SHOWN} more"
+        absent = [
+            shown for shown, pattern in patterns if not pattern.search(body)
+        ]
+
+        def listing(terms: List[str]) -> str:
+            out = ", ".join(terms[:SCOPE_TERMS_SHOWN])
+            if len(terms) > SCOPE_TERMS_SHOWN:
+                out += f" and {len(terms) - SCOPE_TERMS_SHOWN} more"
+            return out
+
         display = scope["display"]
+        partial = any(
+            c.get("code") == CAVEAT_SCOPE_SCAN_PARTIAL
+            for c in structured.get("caveats") or []
+        )
+        message = (
+            f"The hits checked so far include none in {display}, but the "
+            if partial
+            else f"The search returned no hit in {display}, but the "
+        ) + f"text of {display} does contain {listing(present)}."
+        if absent:
+            message += (
+                f" It does not contain {listing(absent)}, so a query that "
+                "needs every term has no match there."
+            )
+        if not partial:
+            message += (
+                " The publisher's search can miss a section's own words -- "
+                "a phrase is not matched against a defined term printed in "
+                "quotation marks."
+            )
+        message += (
+            " Do not treat "
+            + ("the words found" if absent else "this")
+            + " as absent: read the section with get_section (guid "
+            f"{scope['guid']})."
+        )
         return self._append_note(
-            text,
-            structured,
-            CAVEAT_SCOPE_TEXT_HAS_TERMS,
-            f"The search returned no hit in {display}, but the text of "
-            f"{display} does contain {listed}. The publisher's search can "
-            "miss a section's own words -- a phrase is not matched against "
-            "a defined term printed in quotation marks -- so do not treat "
-            "this as absent: read it with get_section (guid "
-            f"{scope['guid']}).",
+            text, structured, CAVEAT_SCOPE_TEXT_HAS_TERMS, message
         )
 
     async def _scan_hits(self, query: str, page: int) -> tuple:

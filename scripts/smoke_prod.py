@@ -649,6 +649,20 @@ except Exception as e:
     check("search_code: words the search missed in a section are reported",
           False, repr(e))
 
+# A search within a heading section takes in the sections numbered under it.
+try:
+    r = call_tool("search_code", {"query": '"render interpretations"',
+                                  "within": "23.70.703"})
+    sc = structured_of(r) or {}
+    ok, why = conforms("ecode__search_code", sc)
+    refs = [row.get("ref") for row in sc.get("rows") or []]
+    check("search_code: within a heading section covers its parts",
+          ok and any("23.70.703.1" in (ref or "") for ref in refs),
+          why or f"rows={refs}")
+except Exception as e:
+    check("search_code: within a heading section covers its parts",
+          False, repr(e))
+
 # A section longer than one response shows its history note up front.
 try:
     # The Title 21 definitions: far longer than one response.
