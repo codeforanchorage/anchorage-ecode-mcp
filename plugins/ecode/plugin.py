@@ -78,7 +78,9 @@ SECTION_REF_RE = re.compile(
 # kind word (may be absent), group 2 the number. A kind WORD must be
 # followed by whitespace, or "CHA-CT.010" would parse as "ch" + "A-CT.010".
 REF_WITH_KIND_RE = re.compile(
-    r"^(charter\s+(?:(?:section|sec\.?)\s+|§\s*)"
+    # "Charter 4.01" is how the Charter is cited: the word "Section" is
+    # optional after it.
+    r"^(charter\s+(?:(?:section|sec\.?)\s+|§\s*)?"
     r"|(?:title|ttl\.?|chapter|ch\.?|section|sec\.?|amc)\s+"
     r"|§+\s*)?"
     r"([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)$",
@@ -2009,7 +2011,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.21.2"
+    plugin_version = "1.21.3"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -3779,7 +3781,7 @@ class EcodePlugin(MCPPlugin):
             raise ToolInputError(
                 f"within {within!r} is not a title, chapter, section or "
                 "guid." + hint + " The Charter is 'Charter' (one article: "
-                "'Charter Article IV')."
+                "'Charter Article IV'; one section: 'Charter 4.01')."
             )
 
         in_scope: set = set()
@@ -8154,7 +8156,12 @@ class EcodePlugin(MCPPlugin):
         structured["ordinance_pdfs"] = pdfs
         listed = "; ".join(
             f"{o['ordinance']} ({o['url']})"
-            + (f" -- its title: {o['subject']}" if o["subject"] else "")
+            # The sentence closes with its own full stop.
+            + (
+                f" -- its title: {o['subject'].rstrip('. ')}"
+                if o["subject"]
+                else ""
+            )
             for o in pdfs
         )
         if not structured.get("found"):

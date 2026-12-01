@@ -901,6 +901,8 @@ class TestPendingOrdinanceTitles:
         assert pdf["subject"] == self.TITLES[PDF_108]
         assert pdf["amends"] == ["3.102", "7.15.040"]
         assert f"its title: {self.TITLES[PDF_108]}" in text
+        # The title's own full stop is not doubled by the sentence's.
+        assert "7.15.040. Read it" in text
 
     @pytest.mark.asyncio
     async def test_slow_titles_never_hold_up_the_result(self, monkeypatch):

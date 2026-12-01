@@ -182,6 +182,8 @@ class TestParseRef:
             ("Sec. 21.05.010", (KIND_SECTION, "21.05.010", False)),
             ("Charter Section 17.05", (KIND_SECTION, "17.05", True)),
             ("charter § 17.05", (KIND_SECTION, "17.05", True)),
+            ("Charter 17.05", (KIND_SECTION, "17.05", True)),
+            ("charter  4.01.", (KIND_SECTION, "4.01", True)),
             # A kind word needs a space after it: these are whole numbers.
             ("CHA-CT.010", (None, "CHA-CT.010", False)),
             ("CCT.020", (None, "CCT.020", False)),

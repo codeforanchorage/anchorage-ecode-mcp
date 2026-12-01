@@ -663,6 +663,19 @@ except Exception as e:
     check("search_code: within a heading section covers its parts",
           False, repr(e))
 
+# A Charter section is a scope when cited the usual way, without "Section".
+try:
+    r = call_tool("search_code", {"query": "assembly",
+                                  "within": "Charter 4.01"})
+    sc = structured_of(r) or {}
+    ok, why = conforms("ecode__search_code", sc)
+    check("search_code: 'Charter 4.01' is accepted as a scope",
+          ok and not r.get("isError") and bool(sc.get("rows")),
+          why or f"rows={len(sc.get('rows') or [])}")
+except Exception as e:
+    check("search_code: 'Charter 4.01' is accepted as a scope",
+          False, repr(e))
+
 # A section longer than one response shows its history note up front.
 try:
     # The Title 21 definitions: far longer than one response.
