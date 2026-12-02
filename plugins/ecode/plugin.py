@@ -22,7 +22,7 @@ import os
 import re
 import time
 import zlib
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
@@ -302,6 +302,11 @@ TITLE_ATTACHMENT_FILE_RE = re.compile(
     r"^[A-Z0-9]+-\S+\s+(.+?)\.pdf$", re.IGNORECASE
 )
 _TITLE_ATTACHMENTS_KEY = "title-attachments"
+# The index is also kept in the shared cache (see SHARED_CACHE_ENV), so a
+# new container does not run the search before its first such read; the
+# search can wait several seconds on eCode360. It lists the code's own
+# attachments, so it cannot change without the code's date changing.
+_TITLE_ATTACHMENTS_SHARED_PATH = "/title-attachments"
 # Each of those ordinances states what it does in its own title, on the
 # first page: "AN ORDINANCE OF THE ANCHORAGE MUNICIPAL ASSEMBLY AMENDING
 # ANCHORAGE MUNICIPAL CODE CHAPTER 4.60 AND 27.30.085 TO ENACT ...". The
@@ -2011,7 +2016,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.21.3"
+    plugin_version = "1.21.4"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -3257,11 +3262,71 @@ class EcodePlugin(MCPPlugin):
     ) -> Dict[str, List[Dict[str, str]]]:
         """{title index number, lower case: [{name, url}]} for every PDF
         attached to a title. See TITLE_ATTACHMENT_QUERY. Kept as long as
-        the outline is."""
+        the outline is, and in the shared cache when there is one.
+
+        One lock per container: sections read together in a batch all
+        wait for the one search instead of each running it."""
         key = (self.plugin_config.base_url, _TITLE_ATTACHMENTS_KEY)
         cached = _STATIC_CACHE.get(key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
+        shared = self._shared_cache_client()
+        # Before the lock, as in _get_shared_static_json.
+        code_date = await self._code_last_updated() if shared else None
+        store = False
+        async with self._static_lock(key):
+            cached = _STATIC_CACHE.get(key)
+            if cached and cached[0] > time.monotonic():
+                return cached[1]
+            index = None
+            if shared and code_date:
+                stored = await self._shared_cache_get(
+                    shared,
+                    _TITLE_ATTACHMENTS_SHARED_PATH,
+                    code_date,
+                    check=self._stored_title_attachments,
+                )
+                if stored is not None:
+                    index = stored["index"]
+            if index is None:
+                index = await self._search_title_attachments()
+                # An empty list is more likely a bad answer than the
+                # truth (the code has fifteen such PDFs): keep it out of
+                # the shared cache, so it lasts one container at most.
+                store = bool(shared and code_date and index)
+            _STATIC_CACHE[key] = (time.monotonic() + STATIC_CACHE_TTL_S, index)
+        if store:
+            await self._shared_cache_put(
+                shared,
+                _TITLE_ATTACHMENTS_SHARED_PATH,
+                code_date,
+                {"index": index},
+            )
+        return index
+
+    @staticmethod
+    def _stored_title_attachments(data: Any) -> bool:
+        """Whether a stored object has the shape _title_attachment_index
+        stores. The URLs are still checked by read_attachment when used."""
+        index = data.get("index") if isinstance(data, dict) else None
+        if not isinstance(index, dict):
+            return False
+        return all(
+            isinstance(k, str)
+            and isinstance(rows, list)
+            and all(
+                isinstance(row, dict)
+                and isinstance(row.get("name"), str)
+                and isinstance(row.get("url"), str)
+                for row in rows
+            )
+            for k, rows in index.items()
+        )
+
+    async def _search_title_attachments(
+        self,
+    ) -> Dict[str, List[Dict[str, str]]]:
+        """The index of _title_attachment_index, from eCode360's search."""
         index: Dict[str, List[Dict[str, str]]] = {}
         for page in range(TITLE_ATTACHMENT_PAGES):
             data = await self._search(TITLE_ATTACHMENT_QUERY, page)
@@ -3288,7 +3353,6 @@ class EcodePlugin(MCPPlugin):
                 break
         for rows in index.values():
             rows.sort(key=lambda row: row["url"])
-        _STATIC_CACHE[key] = (time.monotonic() + STATIC_CACHE_TTL_S, index)
         return index
 
     async def _with_title_attachments(self, data: Any) -> Any:
@@ -4595,9 +4659,15 @@ class EcodePlugin(MCPPlugin):
         return f"v{SHARED_CACHE_VERSION}/{path.strip('/')}.json"
 
     async def _shared_cache_get(
-        self, shared: Tuple[Any, str], path: str, code_date: str
+        self,
+        shared: Tuple[Any, str],
+        path: str,
+        code_date: str,
+        check: Optional[Callable[[Any], bool]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """The stored response for `path`, if it is current. Never raises."""
+        """The stored response for `path`, if it is current. Never raises.
+        `check` judges the stored data's shape; by default it must be a
+        dict with a string `content`."""
         client, bucket = shared
         key = self._shared_cache_key(path)
 
@@ -4617,8 +4687,12 @@ class EcodePlugin(MCPPlugin):
             if (
                 stored.get("version") != SHARED_CACHE_VERSION
                 or stored.get("path") != path
-                or not isinstance(data, dict)
-                or not isinstance(data.get("content"), str)
+                or not (
+                    check(data)
+                    if check is not None
+                    else isinstance(data, dict)
+                    and isinstance(data.get("content"), str)
+                )
             ):
                 raise _SharedCacheUnusable("unexpected object shape")
         except Exception as e:  # noqa: BLE001 - never fail a tool call
