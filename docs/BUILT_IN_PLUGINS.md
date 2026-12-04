@@ -202,11 +202,22 @@ each. A section shorter than its even share leaves the rest to the longer
 ones, so one long section among short ones is shown whole when the batch has
 room. One that is cut short names the `get_section` offset to read on from.
 
-### `find_definition(term)`
+### `find_definition(term, within=None)`
 
 How the code defines a term: the defined term, its full text, and the section
 it is defined in. A term defined in more than one place returns up to 8
-definitions with a `multiple_definitions` caveat.
+definitions in full with a `multiple_definitions` caveat; the rest are listed
+by section, without text, in `more_definitions`. Up to the first 60 title
+matches are examined (three upstream pages, the second and third asked for
+together and only when the first says there are more); a term with more says
+so in a `more_definitions_available` caveat.
+
+`within` keeps the definitions inside a title, chapter or section, written as
+for `search_code` (`Title 3`, `Chapter 9.28`, `Charter`), and is resolved the
+same way: the scan reads up to 200 title matches and keeps those placed under
+the node. Use it when the question concerns one area of law: a common term
+such as "director" is defined in dozens of places, and the definition that
+applies is the one in that area.
 
 A definition that contains a list is rendered as `get_section` renders it:
 the list is placed after the colon that introduces it. When that placement
@@ -457,7 +468,7 @@ code and a message. The ones seen most often:
 | --- | --- |
 | Search results per page | 20 |
 | Sections per `get_sections` call | 10 |
-| Definitions per `find_definition` call | 8 |
+| Definitions printed in full per `find_definition` call | 8 (up to 40 more listed) |
 | PDF download size | 20 MB |
 | PDF text per call | 40,000 characters |
 

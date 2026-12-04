@@ -225,6 +225,13 @@ UNPLACED_NAMES_SHOWN = 3
 # term in quotes. title:"term" finds them (verified live 2026-11-15).
 DEFINITION_NUMBER_RE = re.compile(r"^(.*)\{\d+\}$")
 MAX_DEFINITIONS = 8
+# Title matches a code-wide lookup examines: this many upstream pages of 20,
+# asked for together. A common term ("director") has dozens, and the one for
+# the area of law in question was often past the first page.
+DEFINITION_SCAN_PAGES = 3
+# Definitions past MAX_DEFINITIONS are listed by section, without text, up
+# to this many.
+MAX_DEFINITIONS_LISTED = 40
 MAX_TERM_CHARS = 100
 # Caps on the free-text search arguments. A real query is a phrase or a
 # few terms joined with AND; `within` is a short reference. The caps keep
@@ -324,6 +331,7 @@ _TITLE_ATTACHMENTS_SHARED_PATH = "/title-attachments"
 # but also returns the ordinance tables and any PDF that mentions it, so a
 # hit is kept only when its snippet shows the number after "AO".
 ORDINANCE_CITING_PAGES = 3
+ORDINANCE_CITING_EAGER_PAGES = 2
 # The citation runs to the next ";" or ")", past a version suffix such as
 # "(S-1)" whose own bracket must not end it.
 ORDINANCE_CITATION_TEMPLATE = (
@@ -652,6 +660,10 @@ QUOTED_SINGLE_WILDCARD_RE = re.compile(r'"([^"\s]*\*[^"\s]*)"')
 # and subsection nodes such as 9.04.010B{43} are not in the outline but
 # belong to § 9.04.010. PDF documents have no place and are left out.
 SCOPE_SCAN_PAGES = 10
+# After a scan's first page, the rest of its window is asked for in ONE
+# wave. eCode360's search sometimes pauses ~5 s, and requests sent together
+# pause together, so two waves of five paid the pause twice.
+SCOPE_SCAN_CONCURRENCY = SCOPE_SCAN_PAGES - 1
 SEARCH_PAGE_SIZE = 20
 # Named state acts whose citation is known, so the hint can be concrete.
 STATE_LAW_CITATIONS = {
@@ -1180,6 +1192,29 @@ DEFINITION_OUTPUT_SCHEMA = {
                 },
                 "required": ["guid", "exact_match", "url"],
             },
+        },
+        "more_definitions": {
+            "type": "array",
+            "description": (
+                "Further definitions found but not printed in full: read "
+                "one with get_section(guid), or pass within to print those "
+                "in one title or chapter."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "guid": {"type": "string"},
+                    "term": {"type": ["string", "null"]},
+                    "exact_match": {"type": "boolean"},
+                    "defined_in": {"type": ["string", "null"]},
+                    "url": {"type": "string"},
+                },
+                "required": ["guid", "exact_match", "url"],
+            },
+        },
+        "within": {
+            "type": ["string", "null"],
+            "description": "The part of the code searched; null for all of it.",
         },
         "summary": {"type": "string"},
         "caveats": _CAVEAT_SCHEMA,
@@ -2016,7 +2051,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.21.4"
+    plugin_version = "1.22.0"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -2359,7 +2394,10 @@ class EcodePlugin(MCPPlugin):
                     "title, so report the one for the area of law the "
                     "question concerns and say which section it comes "
                     "from. Pass the bare term, singular, without quotes "
-                    "(e.g. 'minor offense', 'vehicle')."
+                    "(e.g. 'minor offense', 'vehicle'). When the question "
+                    "is about one area of law, pass within (e.g. 'Title 3', "
+                    "'Chapter 9.28') to get the definitions there in full; "
+                    "a common term is defined in dozens of places."
                 ),
                 input_schema={
                     "type": "object",
@@ -2369,6 +2407,15 @@ class EcodePlugin(MCPPlugin):
                             "description": (
                                 "The word or phrase whose definition you "
                                 "want, e.g. 'occupant'"
+                            ),
+                        },
+                        "within": {
+                            "type": "string",
+                            "description": (
+                                "Optional: only definitions inside this "
+                                "title, chapter or section, written as for "
+                                "search_code (e.g. 'Title 3', 'Chapter "
+                                "9.28', 'Charter')."
                             ),
                         },
                     },
@@ -2652,18 +2699,10 @@ class EcodePlugin(MCPPlugin):
                         "phrase or a few terms joined with AND."
                     )
                 page = self._search_page_arg(arguments)
-                within = arguments.get("within")
-                if within is not None and str(within).strip():
-                    if len(str(within).strip()) > MAX_WITHIN_CHARS:
-                        raise ToolInputError(
-                            f"within is too long (at most {MAX_WITHIN_CHARS} "
-                            "characters). Pass a title, chapter or section "
-                            "reference such as 'Title 9' or 'Chapter 9.28'."
-                        )
+                within = self._within_arg(arguments)
+                if within:
                     return self._ok(
-                        *await self._scoped_search(
-                            query, page, str(within).strip()
-                        )
+                        *await self._scoped_search(query, page, within)
                     )
                 data = await self._search(query, page)
                 text, structured = self._format_search(data, query, page)
@@ -2740,7 +2779,24 @@ class EcodePlugin(MCPPlugin):
 
             if tool_name == "find_definition":
                 term = self._term_arg(arguments)
-                data = await self._search(f'title:"{term}"', 0)
+                within = self._within_arg(arguments)
+                query = f'title:"{term}"'
+                scope = None
+                if within:
+                    scope, (raw, total, max_pages) = await asyncio.gather(
+                        self._resolve_scope(within),
+                        self._scan_hits(query, 0),
+                    )
+                    data = {
+                        "results": [
+                            h for h in raw if self._hit_in_scope(h, scope)
+                        ],
+                        "totalResultCount": total,
+                        "maxPages": max_pages,
+                    }
+                    examined = len(raw)
+                else:
+                    data, examined = await self._definition_search(query)
                 hits = self._definition_hits(data, term)
                 reordered: Set[str] = set()
                 bodies = await self._fetch_definition_bodies(
@@ -2748,7 +2804,13 @@ class EcodePlugin(MCPPlugin):
                 )
                 return self._ok(
                     *self._format_definitions(
-                        term, data, hits, bodies, reordered
+                        term,
+                        data,
+                        hits,
+                        bodies,
+                        reordered,
+                        examined=examined,
+                        scope=scope,
                     )
                 )
 
@@ -2783,33 +2845,44 @@ class EcodePlugin(MCPPlugin):
 
             if tool_name == "find_ordinance":
                 base, asked = self._ordinance_number_arg(arguments)
-                table, listing, updated = await asyncio.gather(
-                    # The table takes eCode360 about 9 s to produce and
-                    # changes only when the code is republished, so it is
-                    # kept as long as the outline is, not for 5 minutes.
-                    self._fetch_section_titled(
-                        ORDINANCE_TABLE_TITLE, static=True
-                    ),
-                    self._fetch_ordinance_list(),
-                    self._code_last_updated(),
+                # The PDF list is one search that needs nothing else, so it
+                # runs beside the lookup: one after the other, each could
+                # wait out eCode360's ~5 s search pause in turn.
+                pending_task = asyncio.ensure_future(
+                    self._pending_ordinances()
                 )
-                # After the table, not beside it: the table can take 9 s,
-                # and this short search must not be the one left waiting.
-                pending = await self._pending_ordinances()
-                numbers = self._outline_section_numbers(await self._get_toc())
-                text, structured = self._format_ordinance_lookup(
-                    base, asked, table, listing, updated, numbers
-                )
-                # The table has no row (too new, usually): find the
-                # sections that cite it, which is the search a caller
-                # would otherwise have to run next.
-                citing = (
-                    None
-                    if structured["found"]
-                    else await self._citing_sections(
-                        structured["search_query"].strip('"')
+                try:
+                    table, listing, updated = await asyncio.gather(
+                        # The table takes eCode360 about 9 s to produce and
+                        # changes only when the code is republished, so it
+                        # is kept as long as the outline is (and in the
+                        # shared cache), not for 5 minutes.
+                        self._fetch_section_titled(
+                            ORDINANCE_TABLE_TITLE, static=True
+                        ),
+                        self._fetch_ordinance_list(),
+                        self._code_last_updated(),
                     )
-                )
+                    numbers = self._outline_section_numbers(
+                        await self._get_toc()
+                    )
+                    text, structured = self._format_ordinance_lookup(
+                        base, asked, table, listing, updated, numbers
+                    )
+                    # The table has no row (too new, usually): find the
+                    # sections that cite it, which is the search a caller
+                    # would otherwise have to run next.
+                    citing = (
+                        None
+                        if structured["found"]
+                        else await self._citing_sections(
+                            structured["search_query"].strip('"')
+                        )
+                    )
+                    pending = await pending_task
+                finally:
+                    if not pending_task.done():
+                        pending_task.cancel()
                 text, structured = self._with_citing_sections(
                     text, structured, citing
                 )
@@ -3406,6 +3479,40 @@ class EcodePlugin(MCPPlugin):
     def _norm_term(text: Optional[str]) -> str:
         cleaned = _QUOTE_CHARS_RE.sub("", text or "")
         return " ".join(cleaned.split()).rstrip(".").lower()
+
+    @staticmethod
+    def _within_arg(arguments: Dict[str, Any]) -> Optional[str]:
+        """The stripped `within` argument, or None when not given."""
+        within = arguments.get("within")
+        if within is None or not str(within).strip():
+            return None
+        within = str(within).strip()
+        if len(within) > MAX_WITHIN_CHARS:
+            raise ToolInputError(
+                f"within is too long (at most {MAX_WITHIN_CHARS} "
+                "characters). Pass a title, chapter or section "
+                "reference such as 'Title 9' or 'Chapter 9.28'."
+            )
+        return within
+
+    async def _definition_search(self, query: str) -> tuple:
+        """(the first DEFINITION_SCAN_PAGES pages of `query` as one search
+        response, the number of hits in it). Most terms fit on the first
+        page; when that page says there are more, the next ones are asked
+        for together, so they share any search pause."""
+        first = dict(await self._search(query, 0) or {})
+        max_pages = self._as_int(first.get("maxPages", 1), default=1)
+        rest = await asyncio.gather(
+            *(
+                self._search(query, p)
+                for p in range(1, min(max_pages, DEFINITION_SCAN_PAGES))
+            )
+        )
+        results: List[Dict[str, Any]] = list(first.get("results") or [])
+        for data in rest:
+            results.extend((data or {}).get("results") or [])
+        first["results"] = results
+        return first, len(results)
 
     def _definition_hits(
         self, data: Dict[str, Any], term: str
@@ -4131,7 +4238,7 @@ class EcodePlugin(MCPPlugin):
         raw_total = first.get("totalResultCount")
         query_total = None if raw_total is None else self._as_int(raw_total)
 
-        gate = asyncio.Semaphore(BATCH_CONCURRENCY)
+        gate = asyncio.Semaphore(SCOPE_SCAN_CONCURRENCY)
 
         async def one(upstream_page: int) -> Dict[str, Any]:
             async with gate:
@@ -5026,7 +5133,8 @@ class EcodePlugin(MCPPlugin):
                 lines.append(
                     "   (Ordinance PDF — an ordinance not yet worked into "
                     "the code text, not the code itself; pass the link "
-                    "below to read_attachment)"
+                    "below to read_attachment, with find=<a word or "
+                    "phrase> to list the pages it is on)"
                 )
             elif is_pdf:
                 lines.append(
@@ -7185,6 +7293,8 @@ class EcodePlugin(MCPPlugin):
         hits: List[Dict[str, Any]],
         bodies: List[Optional[str]],
         reordered: Optional[Set[str]] = None,
+        examined: Optional[int] = None,
+        scope: Optional[Dict[str, Any]] = None,
     ) -> tuple:
         raw_total = data.get("totalResultCount")
         total_count = (
@@ -7223,25 +7333,66 @@ class EcodePlugin(MCPPlugin):
                 }
             )
 
-        exact = sum(1 for d in definitions if d["exact_match"])
+        more: List[Dict[str, Any]] = []
+        for hit in hits[len(shown):][:MAX_DEFINITIONS_LISTED]:
+            more.append(
+                {
+                    "guid": hit["guid"],
+                    "term": hit["term"],
+                    "exact_match": hit["exact_match"],
+                    "defined_in": hit["defined_in"],
+                    "url": PUBLIC_URL.format(guid=hit["guid"]),
+                }
+            )
+        if more:
+            lines.append(
+                f"Also defined ({len(hits) - len(shown)} more, not printed "
+                "in full; read one with get_section on its guid):"
+            )
+            for d in more:
+                where = f"§ {d['defined_in']}" if d["defined_in"] else "?"
+                related = "" if d["exact_match"] else "  [related term]"
+                lines.append(
+                    f"   {where}  {d['term'] or '(untitled)'}{related}"
+                    f"   guid: {d['guid']}"
+                )
+            lines.append("")
+
+        display = scope["display"] if scope else None
+        where_note = f" within {display}" if display else ""
         if not definitions:
-            summary = f"No published definition found for {term!r}."
-            entries.append(
-                (
-                    CAVEAT_NO_DEFINITION_FOUND,
+            summary = (
+                f"No published definition found for {term!r}{where_note}."
+            )
+            if display:
+                message = (
+                    f"No separately published definition titled {term!r} "
+                    f"is in {display}. The term may be defined for the "
+                    "whole code, or in the title that the chapter's own "
+                    "definitions section points to: call find_definition "
+                    "without within to see every definition of it."
+                )
+            else:
+                message = (
                     f"The code has no separately published definition "
                     f"titled {term!r}. That does not mean the term is "
                     "undefined: it may be defined inline in a section, "
                     "under a different form of the word (try the singular "
                     "or a shorter phrase), or by state law. Next step: "
                     f'search_code with "{term}" AND means, or '
-                    f'title:Definitions AND "{term}".',
+                    f'title:Definitions AND "{term}".'
                 )
-            )
+            entries.append((CAVEAT_NO_DEFINITION_FOUND, message))
         else:
             summary = (
-                f"{len(definitions)} definition(s) for {term!r}"
-                f" ({exact} exact match(es))."
+                f"{len(hits)} definition(s) for {term!r}{where_note}"
+                f" ({sum(1 for h in hits if h['exact_match'])} exact "
+                f"match(es))"
+                + (
+                    f"; the first {len(definitions)} in full."
+                    if len(hits) > len(definitions)
+                    else "."
+                )
             )
             if len(definitions) > 1:
                 entries.append(
@@ -7255,19 +7406,37 @@ class EcodePlugin(MCPPlugin):
                         "the scope is unclear.",
                     )
                 )
-        if len(hits) > len(shown) or (definitions and max_pages > 1):
-            of_total = (
-                total_count if total_count is not None else "an unknown number"
-            )
-            entries.append(
-                (
-                    CAVEAT_MORE_DEFINITIONS,
-                    f"Showing {len(definitions)} definition(s); more may "
-                    "exist (only the first 20 title matches were "
-                    f"examined, of {of_total}). To see the rest, use "
-                    f'search_code with title:"{term}" and page through.',
+        if examined is None:
+            examined = len(data.get("results") or [])
+        cut_off = (
+            total_count is None and max_pages > 1
+        ) or (total_count is not None and examined < total_count)
+        if len(hits) > len(shown) or cut_off:
+            parts = []
+            if len(hits) > len(shown):
+                parts.append(
+                    f"{len(hits) - len(shown)} more definition(s) are "
+                    "listed above without their text."
                 )
-            )
+            if cut_off:
+                of_total = (
+                    total_count
+                    if total_count is not None
+                    else "an unknown number"
+                )
+                parts.append(
+                    f"Only the first {examined} of {of_total} title "
+                    "matches were examined, so more may exist; to see "
+                    f'the rest, use search_code with title:"{term}" and '
+                    "page through."
+                )
+            if not display:
+                parts.append(
+                    "The definition that applies is the one in the title "
+                    "or chapter of the question: pass within (e.g. "
+                    "'Title 3') to print the definitions there in full."
+                )
+            entries.append((CAVEAT_MORE_DEFINITIONS, " ".join(parts)))
         if from_snippet:
             entries.append(
                 (
@@ -7306,6 +7475,8 @@ class EcodePlugin(MCPPlugin):
             "term": term,
             "total_count": total_count,
             "definitions": definitions,
+            "more_definitions": more,
+            "within": display,
             "summary": summary,
             "caveats": caveats,
         }
@@ -7865,11 +8036,25 @@ class EcodePlugin(MCPPlugin):
         )
         rows: List[Dict[str, Any]] = []
         complete = True
+        query = self._ordinance_search_query(base)
         try:
-            for page in range(ORDINANCE_CITING_PAGES):
-                data = await self._search(
-                    self._ordinance_search_query(base), page
+            # The first ORDINANCE_CITING_EAGER_PAGES pages are asked for
+            # together (a second page is common and the two then share one
+            # search pause); a further page only when the last was full.
+            fetched = list(
+                await asyncio.gather(
+                    *(
+                        self._search(query, page)
+                        for page in range(ORDINANCE_CITING_EAGER_PAGES)
+                    )
                 )
+            )
+            while (
+                len(fetched) < ORDINANCE_CITING_PAGES
+                and len((fetched[-1] or {}).get("results") or []) >= 20
+            ):
+                fetched.append(await self._search(query, len(fetched)))
+            for data in fetched:
                 results = (data or {}).get("results") or []
                 for hit in results:
                     if hit.get("pdf") or hit.get("type") in ("doc", "law"):

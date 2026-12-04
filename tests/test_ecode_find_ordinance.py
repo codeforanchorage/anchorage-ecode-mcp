@@ -630,10 +630,13 @@ class TestOrdinanceItselfAsPdf:
         assert sc["summary"].startswith("AO No. 2026-108(S) has been adopted")
         assert text.startswith(sc["summary"])
         assert PDF_108 in text and "read_attachment" in text
-        # One search for the ordinance PDFs, one for sections citing it.
-        assert p.queries == [
-            {"query": PENDING_ORDINANCE_QUERY, "page": 0},
+        # One search for the ordinance PDFs, and the first two pages of the
+        # search for sections citing it, asked for together; the PDF
+        # search runs beside the lookup, so the order is not fixed.
+        assert sorted(p.queries, key=lambda q: (q["query"], q["page"])) == [
             {"query": '"2026-108"', "page": 0},
+            {"query": '"2026-108"', "page": 1},
+            {"query": PENDING_ORDINANCE_QUERY, "page": 0},
         ]
         assert sc["citing_sections"] == []
 

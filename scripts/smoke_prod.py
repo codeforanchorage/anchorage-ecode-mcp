@@ -741,6 +741,25 @@ except Exception as e:
     check("find_definition: 'minor offense' returns its published definition",
           False, repr(e))
 
+# A term defined in many titles: `within` prints the definitions in one.
+try:
+    r = call_tool("find_definition", {"term": "director",
+                                      "within": "Title 3"})
+    sc = structured_of(r) or {}
+    ok, why = conforms("ecode__find_definition", sc)
+    where = [d.get("defined_in") for d in sc.get("definitions") or []]
+    check(
+        "find_definition: within='Title 3' gives the Title 3 definitions",
+        ok
+        and not r["result"].get("isError")
+        and "3.30.005" in where
+        and all((w or "").startswith("3.") for w in where),
+        why or f"defined_in={where}",
+    )
+except Exception as e:
+    check("find_definition: within='Title 3' gives the Title 3 definitions",
+          False, repr(e))
+
 try:
     r = call_tool("find_definition", {"term": "zzqx nonexistent term"})
     sc = structured_of(r) or {}

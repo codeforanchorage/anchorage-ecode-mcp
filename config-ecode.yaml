@@ -1,6 +1,6 @@
 ---
 server_name: "Anchorage Municipal Code MCP"
-server_version: "1.23.4"
+server_version: "1.24.0"
 description: "Municipality of Anchorage municipal code (eCode360) MCP server - Safe, conversational, read-only access to the Anchorage Municipal Code: search, browse, and read sections."
 organization: "Municipality of Anchorage"
 
@@ -65,7 +65,10 @@ instructions: |
      rather than searching. A term is often defined separately in several
      titles and each definition applies only within its own chapter or
      title: use the one for the area of law in question and cite its
-     section.
+     section. When the question is about one area, pass within (e.g.
+     find_definition("director", within="Title 3")) to get the
+     definitions there in full; a common term is defined in dozens of
+     places and only the first few are printed code-wide.
   5. For "what is the fine / penalty for violating a section" or "what
      refers to this section", use find_references(section number), e.g.
      find_references("9.14.040"). It finds the fine schedule row, penalty
