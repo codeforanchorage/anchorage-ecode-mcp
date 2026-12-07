@@ -760,6 +760,34 @@ except Exception as e:
     check("find_definition: within='Title 3' gives the Title 3 definitions",
           False, repr(e))
 
+# A building-code section number keeps the full stop before its last part.
+try:
+    r = call_tool("find_references", {"section": "23.10.104.15"})
+    sc = structured_of(r) or {}
+    check(
+        "find_references: a four-part number is searched for whole",
+        sc.get("query") == "23.10.104.15*",
+        f"query={sc.get('query')!r}",
+    )
+except Exception as e:
+    check("find_references: a four-part number is searched for whole",
+          False, repr(e))
+
+# A regulations title is accepted by its number alone.
+try:
+    r = call_tool("search_code", {"query": "fee", "within": "R21"})
+    sc = structured_of(r) or {}
+    ok, why = conforms("ecode__search_code", sc)
+    check(
+        "search_code: within='R21' is Title R21",
+        ok
+        and not r["result"].get("isError")
+        and "R21" in ((sc.get("within") or {}).get("display") or ""),
+        why or f"within={sc.get('within')}",
+    )
+except Exception as e:
+    check("search_code: within='R21' is Title R21", False, repr(e))
+
 try:
     r = call_tool("find_definition", {"term": "zzqx nonexistent term"})
     sc = structured_of(r) or {}

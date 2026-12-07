@@ -59,7 +59,8 @@ and must be written without quotes (`indemnif*`, not `"indemnif*"`).
 from the table of contents. It also accepts the parts of the code that are
 cited by name, not number: `Charter`, one article of it (`Charter Article IV`,
 `Article 13 of the Charter`), `Part I` to `Part III`, and `Regulations`. A bare
-`Article IV` is refused, since it does not say it is the Charter's.
+`Article IV` is refused, since it does not say it is the Charter's. A title's
+number alone is taken as that title (`9`, `R21`).
 `get_section`, `get_sections` and `browse_structure` take the same names
 (`get_section` cannot return text for a whole Part; it says to browse it
 instead). eCode360 has no scoped search, so the server does
@@ -90,8 +91,9 @@ from `rows` and `total_count`:
   `within`, only relaxed hits inside the scope are kept: the first 200 hits
   for the relaxed query are checked, and its `total_count` is `null` when
   the query has more.
-- `related_definitions`: when the phrase reads like a definition lookup
-  (`"labor agreement means"`), what `find_definition` returns for the term,
+- `related_definitions`: when the query reads like a definition lookup
+  (`"labor agreement means"`, or `"labor agreement" AND means`), what
+  `find_definition` returns for the term,
   with a `definition_lookup` caveat. A definition is its own entry whose
   heading is the term, so a phrase never spans the term and its text.
   This lookup covers the whole code even with `within`, because a
@@ -192,8 +194,8 @@ Read them with `get_sections`. `parts` is empty for every other section.
 ### `get_sections(sections)`
 
 Up to 10 sections in one call, each given as a guid or a number. The list is
-also accepted under the names `guids` and `guid`, and written out as a JSON
-string. A section that
+also accepted under the names `guids` and `guid`, written out as a JSON
+string, or as one string of numbers or guids separated by commas. A section that
 cannot be fetched is reported in its place with a `section_unavailable` caveat,
 and the rest are still returned.
 
@@ -352,7 +354,9 @@ Where the rest of the code cites a section, for questions such as "what is the
 fine for violating § 9.14.040" or "what refers to this section". It searches
 for the number with a trailing wildcard (`9.14.040*`), because fine schedules
 cite subsections (`§ 9.14.040A.3.a`) that a quoted search for the number does
-not match. The section's own text is left out.
+not match. The section's own text is left out. A building-code section
+numbered in more than three parts (`23.10.104.15`) is searched for under its
+whole number.
 
 Each reference has a snippet of the text around the citation and a `kind`:
 `fine_or_penalty` (judged from the heading), `section`, `document` (a PDF) or

@@ -629,6 +629,14 @@ DEFINITION_QUERY_RE = re.compile(
     r"(?i)^(?:the\s+(?:term|word|phrase)\s+)?(.+?)\s+"
     r"(?:means|shall\s+mean|is\s+defined\s+as|is\s+defined|defined\s+as)$"
 )
+# '"Vacant building" AND means' -- the same lookup written with AND. It
+# matches when the definition is a node of its own and returns nothing when
+# the term is defined inside a longer definitions paragraph.
+DEFINITION_AND_QUERY_RE = re.compile(
+    r'^\s*\+?"([^"*]+)"\s+(?:(?:AND|and|&&)\s+|\+)"?'
+    r"(?i:means|shall\s+mean|defined)"
+    r'"?\s*$'
+)
 RELAXED_MIN_WORDS = 2
 RELAXED_MAX_WORDS = 8
 RELAXED_MAX_ROWS = 10
@@ -660,6 +668,8 @@ QUOTED_SINGLE_WILDCARD_RE = re.compile(r'"([^"\s]*\*[^"\s]*)"')
 # and subsection nodes such as 9.04.010B{43} are not in the outline but
 # belong to § 9.04.010. PDF documents have no place and are left out.
 SCOPE_SCAN_PAGES = 10
+# `within` given as a title's number alone: "9", "21", "R21".
+BARE_TITLE_NUMBER_RE = re.compile(r"^[Rr]?\d{1,3}$")
 # After a scan's first page, the rest of its window is asked for in ONE
 # wave. eCode360's search sometimes pauses ~5 s, and requests sent together
 # pause together, so two waves of five paid the pause twice.
@@ -2051,7 +2061,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.22.0"
+    plugin_version = "1.22.1"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -3079,6 +3089,16 @@ class EcodePlugin(MCPPlugin):
             if isinstance(decoded, list):
                 raw = decoded
         if isinstance(raw, str):
+            # Several references written as one string ("21.05.010,
+            # 21.05.020"). Split only when every piece has a digit, as a
+            # guid or a number does: "Charter, Article IV" is one name.
+            pieces = [p.strip() for p in re.split(r"[,;\n]", raw)]
+            pieces = [p for p in pieces if p]
+            if len(pieces) > 1 and all(
+                any(c.isdigit() for c in p) for p in pieces
+            ):
+                raw = pieces
+        if isinstance(raw, str):
             # A model that has one section in hand often passes a bare
             # string. That is unambiguous, so take it.
             raw = [raw]
@@ -3913,8 +3933,9 @@ class EcodePlugin(MCPPlugin):
             )
 
         parsed = self._parse_ref(within)
-        if parsed is None and within.isdigit() and len(within) <= 3:
-            # "9" for Title 9. Guids are far longer, so this cannot hide one.
+        if parsed is None and BARE_TITLE_NUMBER_RE.match(within):
+            # "9" for Title 9, "R21" for Title R21 of the regulations.
+            # Guids are far longer, so this cannot hide one.
             parsed = (KIND_TITLE, within, False)
         display = ""
         named = self._named_scope(toc, within) if parsed is None else None
@@ -5385,21 +5406,36 @@ class EcodePlugin(MCPPlugin):
         chapter often sits in its title's general definitions section.
         """
         match = SINGLE_PHRASE_RE.match(query or "")
-        if not match or "*" in match.group(1):
+        anded = None if match else DEFINITION_AND_QUERY_RE.match(query or "")
+        if anded:
+            # The term and "means" are already joined with AND, so there
+            # is nothing to relax: only the definition lookup applies.
+            term = " ".join(anded.group(1).split())
+            relaxed_query = ""
+        elif not match or "*" in match.group(1):
             return text, structured
-        phrase = " ".join(match.group(1).split())
-        definition = DEFINITION_QUERY_RE.match(phrase)
-        term = (
-            " ".join(_QUOTE_CHARS_RE.sub("", definition.group(1)).split())
-            if definition
-            else ""
-        )
-        words = [w for w in (re.sub(r"[^\w.$%/-]", "", tok) for tok in phrase.split()) if w]
-        relaxed_query = (
-            " AND ".join(f'"{w}"' for w in words)
-            if RELAXED_MIN_WORDS <= len(words) <= RELAXED_MAX_WORDS
-            else ""
-        )
+        else:
+            phrase = " ".join(match.group(1).split())
+            definition = DEFINITION_QUERY_RE.match(phrase)
+            term = (
+                " ".join(
+                    _QUOTE_CHARS_RE.sub("", definition.group(1)).split()
+                )
+                if definition
+                else ""
+            )
+            words = [
+                w
+                for w in (
+                    re.sub(r"[^\w.$%/-]", "", tok) for tok in phrase.split()
+                )
+                if w
+            ]
+            relaxed_query = (
+                " AND ".join(f'"{w}"' for w in words)
+                if RELAXED_MIN_WORDS <= len(words) <= RELAXED_MAX_WORDS
+                else ""
+            )
 
         reordered: Set[str] = set()
 
@@ -5455,7 +5491,9 @@ class EcodePlugin(MCPPlugin):
                     f"{len(found)} definition(s) are listed below under "
                     "DEFINITIONS. A definition is its own entry in the "
                     "code -- the term is its heading and the text begins "
-                    "'means ...' -- which is why the phrase did not match. "
+                    "'means ...' -- which is why the "
+                    + ("query" if anded else "phrase")
+                    + " did not match. "
                     "A term can be defined differently in several titles: "
                     f"call find_definition({term!r}) for all of them and "
                     "use the one for the area of law in question."
@@ -5593,6 +5631,19 @@ class EcodePlugin(MCPPlugin):
                 f"{text!r} is not a section number. Pass a full section "
                 "number such as '9.14.040' or '9.28.019B'."
             )
+        # The building codes of Title 23 number a section in four or five
+        # parts ("23.10.104.15"). Those further parts are the section's
+        # own number, joined by a full stop, not a subsection written
+        # straight after it: joined without one, "23.10.104.15" was
+        # searched for as "23.10.10415" and nothing ever cited it.
+        if suffix.startswith("."):
+            own = 0
+            while own < len(levels) and levels[own].isdigit():
+                own += 1
+            if own:
+                base = ".".join([base] + levels[:own])
+                rest = ".".join(levels[own:])
+                return (f"{base}.{rest}" if rest else base), base
         return base + subsection, base
 
     @staticmethod
