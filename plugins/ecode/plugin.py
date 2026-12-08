@@ -142,8 +142,8 @@ STATIC_CACHE_TTL_S = 3600.0
 # (base_url, path) -> (expires_at monotonic, json). MODULE level on purpose:
 # the Lambda adapter shuts the plugin down and builds a new instance on
 # every invocation, so a cache held on the instance never saw a second
-# request (18 table-of-contents calls -> 18 upstream fetches over 14 days
-# of prod logs, 2026-11-15). The module outlives the instance for as long
+# request: every table-of-contents call fetched it again. The module
+# outlives the instance for as long
 # as the container stays warm. Plain data only -- nothing here is bound to
 # an event loop. The key carries base_url and the path carries the
 # customer id, so two differently-configured plugins cannot share entries.
@@ -204,8 +204,7 @@ _RECENT_CACHE: Dict[
 # ── Batch reads and definitions ─────────────────────────────────────────
 #
 # get_sections exists because models read a chapter one get_section at a
-# time (79 bursts in 14 days of prod logs, the longest 19 calls), each a
-# separate Lambda invocation.
+# time, each a separate Lambda invocation.
 MAX_BATCH_SECTIONS = 10
 # Upstream requests in flight at once for one tool call.
 BATCH_CONCURRENCY = 5
@@ -476,6 +475,7 @@ CAVEAT_DEFINITION_LOOKUP = "definition_lookup"
 CAVEAT_RELAXED_MATCH = "relaxed_match"
 CAVEAT_OUTLINE_DEPTH_LIMITED = "outline_depth_limited"
 CAVEAT_MORE_REFERENCES = "more_references_available"
+CAVEAT_LONGER_NUMBERS_LEFT_OUT = "longer_numbers_left_out"
 CAVEAT_ORDINANCE_LIST_SCOPE = "ordinance_list_scope"
 CAVEAT_MORE_ORDINANCES = "more_ordinances_available"
 CAVEAT_ORDINANCE_LIST_UNAVAILABLE = "ordinance_list_unavailable"
@@ -2061,7 +2061,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.22.1"
+    plugin_version = "1.22.2"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -2106,9 +2106,8 @@ class EcodePlugin(MCPPlugin):
             # Deliberately NO upstream call here. The Lambda adapter builds
             # a new plugin on every invocation, so a credential probe in
             # initialize() ran once per REQUEST -- ping, tools/list and the
-            # fleet probe included: 88% of all eCode360 calls over 14 days
-            # of prod logs, adding a median 185 ms (p95 2.5 s) to every
-            # response (2026-11-15). Bad credentials now surface on the
+            # fleet probe included: most of the calls made to eCode360,
+            # and a delay on every response. Bad credentials now surface on the
             # first tool call instead, as a 401/403 that _get_json names
             # and logs as an error; health_check() still probes on demand.
             self._initialized = True
@@ -2685,10 +2684,38 @@ class EcodePlugin(MCPPlugin):
         finally:
             _call_deadline.reset(token)
 
+    def _refuse_misplaced_arguments(
+        self, tool_name: str, arguments: Dict[str, Any]
+    ) -> None:
+        """Refuse an argument that belongs to another tool.
+
+        An argument a tool does not read was dropped without a word, so
+        find_references with `within`, or get_sections with `offset`,
+        answered as if it had been applied. A name no tool uses is still
+        ignored: it cannot be mistaken for a setting that took effect.
+        """
+        takes: Dict[str, List[str]] = {}
+        for tool in self.get_tools():
+            for name in (tool.input_schema or {}).get("properties") or {}:
+                takes.setdefault(name, []).append(tool.name)
+        for name, value in arguments.items():
+            tools = takes.get(name) or []
+            if value is None or not tools or tool_name in tools:
+                continue
+            if tool_name == "get_sections" and name in ("guid", "section"):
+                # Taken as the list of sections: see _sections_arg.
+                continue
+            raise ToolInputError(
+                f"{tool_name} does not take `{name}`; it was not applied. "
+                f"`{name}` is an argument of {', '.join(tools)}. Call "
+                f"{tool_name} again without it."
+            )
+
     async def _execute_tool(
         self, tool_name: str, arguments: Dict[str, Any]
     ) -> ToolResult:
         try:
+            self._refuse_misplaced_arguments(tool_name, arguments)
             if tool_name == "search_code":
                 query = arguments.get("query")
                 if query is not None and not isinstance(query, str):
@@ -3175,10 +3202,31 @@ class EcodePlugin(MCPPlugin):
                 whole = REFERENCE_NUMBER_RE.match(number)
                 if not whole or not whole.group(2) or charter_only:
                     raise
-                guid = await self._resolve_reference(
-                    kind, whole.group(1), charter_only, shown
-                )
-                subsection, number = whole.group(2), whole.group(1)
+                # The section is the longest leading part the outline
+                # lists as one: a building-code section has four or five
+                # parts ("23.10.104.15.1A.1" belongs to 23.10.104.15,
+                # not to the heading 23.10.104).
+                section, guid = whole.group(1), None
+                try:
+                    toc = await self._get_toc()
+                except EcodeAPIError:
+                    toc = None
+                if toc:
+                    for end in range(len(number) - 1, len(section), -1):
+                        if not number[end - 1].isdigit() or number[end].isdigit():
+                            continue
+                        listed = self._outline_matches(
+                            toc, KIND_SECTION, number[:end], False
+                        )
+                        if len(listed) == 1:
+                            section, guid = number[:end], listed[0]["guid"]
+                            break
+                if guid is None:
+                    guid = await self._resolve_reference(
+                        kind, section, charter_only, shown
+                    )
+                subsection = number[len(section):].lstrip(".")
+                number = section
             resolved_from: Optional[str] = (
                 number if kind is None and not charter_only else shown
             )
@@ -3680,10 +3728,8 @@ class EcodePlugin(MCPPlugin):
         if not explicit and number.count(".") != 1:
             # The outline first: it is already in memory and lists every
             # section, while a search costs an upstream call that stalls
-            # for about 5 s one time in eight. Prod, 2026-11-20: reads by
-            # section number took 4 s or more in 13 of 30 calls, reads by
-            # guid in 0 of 9, and 92 of the 93 numbers asked for were in
-            # the outline (the 93rd does not exist). Search still answers
+            # for about 5 s one time in eight, and nearly every number
+            # asked for is in the outline. Search still answers
             # when the outline is unavailable, does not list the number
             # (a building-code part, a subsection), or lists it twice.
             listed: List[Dict[str, Any]] = []
@@ -5410,7 +5456,9 @@ class EcodePlugin(MCPPlugin):
         if anded:
             # The term and "means" are already joined with AND, so there
             # is nothing to relax: only the definition lookup applies.
-            term = " ".join(anded.group(1).split())
+            term = " ".join(
+                _QUOTE_CHARS_RE.sub("", anded.group(1)).split()
+            )
             relaxed_query = ""
         elif not match or "*" in match.group(1):
             return text, structured
@@ -5644,6 +5692,13 @@ class EcodePlugin(MCPPlugin):
                 base = ".".join([base] + levels[:own])
                 rest = ".".join(levels[own:])
                 return (f"{base}.{rest}" if rest else base), base
+            # "23.10.104.15A": the digits are the last part of the
+            # section's number and the letter is a subsection of it.
+            lettered = re.match(r"^(\d+)([A-Za-z].*)$", levels[0])
+            if lettered:
+                base = f"{base}.{lettered.group(1)}"
+                rest = ".".join([lettered.group(2)] + levels[1:])
+                return base + rest, base
         return base + subsection, base
 
     @staticmethod
@@ -5686,11 +5741,30 @@ class EcodePlugin(MCPPlugin):
 
         # The section's own node (and its subsection nodes) mention the
         # number too; they are not references TO it.
+        # A further digit makes it another section: "23.10.104.1" is not
+        # the start of "23.10.104.15".
         def is_self(r: Dict[str, Any]) -> bool:
             own = REFERENCE_PREFIX_RE.sub("", (r.get("number") or "").strip())
-            return own.lower().startswith(base.lower())
+            own, start = own.lower(), base.lower()
+            return own.startswith(start) and not own[len(start):][:1].isdigit()
 
-        citing = [r for r in results if isinstance(r, dict) and not is_self(r)]
+        # The search is for the number with a wildcard, so it also finds
+        # longer numbers that begin with it ("23.10.104.1*" finds
+        # 23.10.104.16). The snippet shows what matched: a hit whose
+        # snippet has only such longer numbers does not cite this one. A
+        # hit whose snippet does not show the number at all is kept.
+        seen_re = re.compile(re.escape(number) + r"(\d?)", re.IGNORECASE)
+
+        def cites_longer_only(r: Dict[str, Any]) -> bool:
+            snippet = self._strip_html(r.get("text") or r.get("snippet", ""))
+            tails = seen_re.findall(snippet)
+            return bool(tails) and all(tails)
+
+        candidates = [
+            r for r in results if isinstance(r, dict) and not is_self(r)
+        ]
+        citing = [r for r in candidates if not cites_longer_only(r)]
+        left_out = len(candidates) - len(citing)
         citing.sort(key=lambda r: REFERENCE_KIND_ORDER.index(kind_of(r)))
         hit_lines, rows = self._render_hits(citing, 1 + page * 20)
         for row in rows:
@@ -5699,7 +5773,17 @@ class EcodePlugin(MCPPlugin):
             )
 
         entries: List[tuple] = []
-        if not rows:
+        more_pages = page + 1 < max_pages
+        if not rows and more_pages:
+            entries.append(
+                (
+                    CAVEAT_NO_REFERENCES_FOUND,
+                    f"No hit on this page of results cites {number} from "
+                    "another part of the code, but more pages remain. Read "
+                    "them before concluding that nothing cites it.",
+                )
+            )
+        elif not rows:
             entries.append(
                 (
                     CAVEAT_NO_REFERENCES_FOUND,
@@ -5712,7 +5796,16 @@ class EcodePlugin(MCPPlugin):
                     "(title:penalties) or browse_structure.",
                 )
             )
-        if page + 1 < max_pages:
+        if left_out:
+            entries.append(
+                (
+                    CAVEAT_LONGER_NUMBERS_LEFT_OUT,
+                    f"{left_out} hit(s) on this page were left out: they "
+                    f"cite a longer number that begins with {number} (a "
+                    "different section), not this one.",
+                )
+            )
+        if more_pages:
             entries.append(
                 (
                     CAVEAT_MORE_REFERENCES,
@@ -7824,7 +7917,16 @@ class EcodePlugin(MCPPlugin):
 
     @staticmethod
     def _ordinance_in_scope(chapters: List[str], scope: str) -> bool:
-        if "." in scope or scope == "Charter":
+        # A disposition can be a whole title ("Title 21"): that ordinance
+        # is in scope for the title and for every chapter of it.
+        whole_titles = {
+            ch.split(" ", 1)[1] for ch in chapters if ch.startswith("Title ")
+        }
+        if scope == "Charter":
+            return scope in chapters
+        if scope.split(".")[0] in whole_titles:
+            return True
+        if "." in scope:
             return scope in chapters
         return any(ch.split(".")[0] == scope for ch in chapters)
 

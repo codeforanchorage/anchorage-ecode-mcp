@@ -358,6 +358,12 @@ not match. The section's own text is left out. A building-code section
 numbered in more than three parts (`23.10.104.15`) is searched for under its
 whole number.
 
+The wildcard also finds longer numbers that begin with the one asked for
+(`23.10.104.1*` finds `23.10.104.16`). A hit whose snippet shows only such a
+number is left out, and the `longer_numbers_left_out` caveat gives the count.
+When no hit on a page cites the section and more pages remain, the result says
+to read them; it does not say that nothing cites the section.
+
 Each reference has a snippet of the text around the citation and a `kind`:
 `fine_or_penalty` (judged from the heading), `section`, `document` (a PDF) or
 `reference_table` (editorial tables such as the Ordinance Disposition Table).
@@ -412,6 +418,10 @@ path shapes are accepted. See [Security](SECURITY.md) before changing that.
 
 Metadata about the library: official name, state, last-updated date and public
 URL. The last-updated date says how current the published text is.
+
+An argument that belongs to another tool (`within` on `find_references`,
+`offset` on `get_sections`) is refused with the names of the tools that take
+it. It is never dropped without a word. A name no tool uses is ignored.
 
 ## Output
 

@@ -773,6 +773,38 @@ except Exception as e:
     check("find_references: a four-part number is searched for whole",
           False, repr(e))
 
+# A longer number that begins with the one asked for is another section.
+try:
+    r = call_tool("find_references", {"section": "23.10.104.1"})
+    sc = structured_of(r) or {}
+    longer = [
+        x.get("ref") for x in sc.get("references") or []
+        if "23.10.104.1" in (x.get("snippet") or "")
+        and not __import__("re").search(
+            r"23\.10\.104\.1(?!\d)", x.get("snippet") or "")
+    ]
+    check(
+        "find_references: longer numbers are not listed as citations",
+        not r["result"].get("isError") and not longer,
+        f"listed={longer}",
+    )
+except Exception as e:
+    check("find_references: longer numbers are not listed as citations",
+          False, repr(e))
+
+# An argument of another tool is refused, not dropped.
+try:
+    r = call_tool("find_references",
+                  {"section": "9.14.040", "within": "Title 9"})
+    check(
+        "find_references: `within` is refused",
+        bool(r["result"].get("isError"))
+        and "does not take" in text_of(r),
+        text_of(r)[:80],
+    )
+except Exception as e:
+    check("find_references: `within` is refused", False, repr(e))
+
 # A regulations title is accepted by its number alone.
 try:
     r = call_tool("search_code", {"query": "fee", "within": "R21"})
