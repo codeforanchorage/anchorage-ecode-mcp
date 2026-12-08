@@ -444,6 +444,24 @@ class TestSharedCache:
         assert len(extractions) == 2
 
     @pytest.mark.asyncio
+    async def test_a_warm_container_downloads_the_pdf_again_to_check(
+        self, s3, extractions
+    ):
+        """The copy of the PDF the container still holds is the one its
+        text was made from, so it cannot show that the file changed."""
+        await _find(_attachment_plugin(_pdf_response(PAGES)), "kennel")
+        s3.code_date = "2027-01-05"
+        changed = _attachment_plugin(_pdf_response(["A cattery"]))
+        sc, _ = await _find(changed, "cattery")
+        assert len(changed.requests) == 1
+        assert sc["page_count"] == 1
+        assert [m["page"] for m in sc["find"]["matches"]] == [1]
+        # and a page read in this container now shows the new file
+        result = await changed.execute_tool("read_attachment", {"url": GOOD_URL})
+        assert "A cattery" in result.content[0]["text"]
+        assert len(changed.requests) == 1
+
+    @pytest.mark.asyncio
     async def test_unfinished_text_of_a_changed_pdf_is_started_again(
         self, s3, one_page_per_call
     ):

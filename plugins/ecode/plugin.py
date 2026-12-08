@@ -2061,7 +2061,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.22.2"
+    plugin_version = "1.22.3"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -2935,7 +2935,9 @@ class EcodePlugin(MCPPlugin):
                         f"page must be 1 or greater (got {page}); pages "
                         "are 1-indexed."
                     )
-                layout = arguments.get("layout", True)
+                layout = arguments.get("layout")
+                if layout is None:
+                    layout = True
                 if not isinstance(layout, bool):
                     raise ToolInputError(
                         f"layout must be true or false (got {layout!r})."
@@ -3058,7 +3060,11 @@ class EcodePlugin(MCPPlugin):
         opaque upstream 404 into a message that names the mistake and says
         how to recover.
         """
-        raw = args.get(name, default)
+        # An explicit null is how some clients send an argument left
+        # blank: it means "not supplied", as it does for the integers.
+        raw = args.get(name)
+        if raw is None:
+            raw = default
         if raw is None or not str(raw).strip():
             raise ToolInputError(
                 f"{name} is required. A guid is the opaque node id returned "
@@ -4634,6 +4640,15 @@ class EcodePlugin(MCPPlugin):
                     # The caller named something that is not in this code
                     # library. A caller mistake, so it must not log as a
                     # server fault.
+                    if path.endswith("/search"):
+                        # No guid was sent: the advice below would point
+                        # the caller at the tool that just failed.
+                        raise EcodeNotFoundError(
+                            f"eCode360 refused the search (HTTP {status}): "
+                            f"{detail}. Rewrite the query: plain words, "
+                            "quoted phrases, AND / OR / NOT.",
+                            status,
+                        ) from e
                     raise EcodeNotFoundError(
                         f"eCode360 has no such entry (HTTP {status}): "
                         f"{detail}. Check the guid -- use search_code to look "
@@ -6563,10 +6578,14 @@ class EcodePlugin(MCPPlugin):
             )
         )
 
-    async def _download_attachment(self, url: str) -> bytes:
+    async def _download_attachment(self, url: str, fresh: bool = False) -> bytes:
         """Fetch a validated attachment URL. No API credentials are sent,
-        and a redirect is an error rather than something to follow."""
-        cached = _ATTACHMENT_CACHE.get(url)
+        and a redirect is an error rather than something to follow.
+
+        `fresh` fetches the file again when this container already holds
+        a copy, and replaces that copy.
+        """
+        cached = None if fresh else _ATTACHMENT_CACHE.get(url)
         if cached is not None:
             return cached
         timeout = self._request_timeout() or self.plugin_config.timeout
@@ -6653,6 +6672,7 @@ class EcodePlugin(MCPPlugin):
             )
         while len(_ATTACHMENT_CACHE) >= ATTACHMENT_CACHE_ENTRIES:
             _ATTACHMENT_CACHE.pop(next(iter(_ATTACHMENT_CACHE)))
+        _ATTACHMENT_CACHE.pop(url, None)
         _ATTACHMENT_CACHE[url] = data
         return data
 
@@ -6846,7 +6866,12 @@ class EcodePlugin(MCPPlugin):
         stale = bool(entry and entry["stale"])
         had = len(entry["texts"]) if entry else 0
         if entry is None or stale or had < entry["page_count"]:
-            pdf = await self._download_attachment(url)
+            # Stored text from before the code's last update is checked
+            # against the PDF as it is NOW. The copy this container holds
+            # is the one that text was made from: comparing against it
+            # always agreed, and the old text was then stored as current
+            # for every container.
+            pdf = await self._download_attachment(url, fresh=stale)
             digest = hashlib.sha256(pdf).hexdigest()
             if entry is not None and entry["pdf_sha256"] != digest:
                 logger.info("the PDF at %s has changed; extracting again", url)
