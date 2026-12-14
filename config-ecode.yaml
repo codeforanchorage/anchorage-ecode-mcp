@@ -1,6 +1,6 @@
 ---
 server_name: "Anchorage Municipal Code MCP"
-server_version: "1.24.3"
+server_version: "1.24.4"
 description: "Municipality of Anchorage municipal code (eCode360) MCP server - Safe, conversational, read-only access to the Anchorage Municipal Code: search, browse, and read sections."
 organization: "Municipality of Anchorage"
 
@@ -27,7 +27,9 @@ instructions: |
      phrases matches every section containing ANY of them -- often
      hundreds. Write precise queries by default: quote exact phrases, join
      terms that must all appear with AND (or +term), exclude with NOT.
-     Parentheses group; proximity ("a b"~3) is NOT supported. A trailing
+     Parentheses group, and are REQUIRED when AND and OR are mixed:
+     write (a OR b) AND c, because a OR b AND c returns only b AND c.
+     Proximity ("a b"~3) is NOT supported. A trailing
      * is a wildcard; write it without quotes (indemnif*, not "indemnif*").
      title:word matches words in a section's heading; it is not a filter
      on Title number (title:9 does not mean Title 9).

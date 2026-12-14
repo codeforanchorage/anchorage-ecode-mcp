@@ -4,7 +4,8 @@ Two behaviours. eCode360 ORs side-by-side terms, so a list of words or
 phrases returns hundreds of hits; and a search that returns nothing used
 to come back with no explanation and no next step.
 
-The server never rewrites a query. It only ATTACHES caveats, so every case
+The server does not reword a query (since 1.24.4 a colon inside a quoted
+phrase goes upstream as a space). It ATTACHES caveats, so every case
 here also checks that the query echoed back is the one the caller sent and
 that the result still conforms to the advertised schema.
 """
@@ -331,7 +332,9 @@ class TestTitleFieldIsHeading:
     @pytest.mark.asyncio
     async def test_empty_result_explains_title_field(self, plugin, query):
         sc, text = await _search(plugin, query, 0)
-        assert _codes(sc) == [
+        # (The query that mixes OR and AND also gets the note about
+        # parentheses, after these two.)
+        assert _codes(sc)[:2] == [
             CAVEAT_NO_MATCH_IN_CODE,
             CAVEAT_TITLE_FIELD_IS_HEADING,
         ]

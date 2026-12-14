@@ -437,6 +437,16 @@ QUERY_TERM_RE = re.compile(
     r'(?:"(?P<phrase>[^"]*)"|(?P<word>[^\s()"]+))'
 )
 QUERY_WORD_RE = re.compile(r"[\w$%]+(?:[.'/-][\w$%]+)*")
+# A section number as a search term ("10.20.041", "R3.70.010"). In running
+# text it is often followed by a subsection letter ("§ 10.20.041A").
+QUERY_SECTION_NUMBER_RE = re.compile(r"[A-Za-z]{0,3}\d+(?:\.\d+)+")
+# For reading a query's shape: a quoted phrase with its field, sign and
+# ~N, then parentheses and bare tokens.
+QUERY_PHRASE_TOKEN_RE = re.compile(r'[+-]?(?:[A-Za-z]+:)?"[^"]*"(?:~\d+)?')
+QUERY_TOKEN_RE = re.compile(r"[()]|[^\s()]+")
+FIELD_PHRASE_RE = re.compile(r'[A-Za-z]+:"[^"]*"')
+CAVEAT_AND_OR_UNGROUPED = "and_or_without_parentheses"
+CAVEAT_FIELD_PHRASE_FIRST = "field_phrase_before_phrase"
 SCOPE_TERMS_SHOWN = 5
 # Bare words too common for their presence in a section to mean anything.
 SCOPE_TEXT_STOP_WORDS = frozenset(
@@ -491,7 +501,9 @@ CAVEAT_ORDINANCE_ROWS_UNDATED = "ordinance_rows_undated"
 # the ~N is ignored and the phrase must match exactly ("shall not liable"~2
 # -> 0 although "shall not be liable" -> 6).
 #
-# The server never rewrites a query; it only says when OR has probably
+# The server does not reword a query (one exception: a colon inside a
+# quoted phrase goes upstream as a space, see _phrase_colons_to_spaces);
+# it only says when OR has probably
 # flooded the result set, and only for a query with no AND / + / NOT at all
 # -- one that already uses an operator was written deliberately.
 OR_CAVEAT_MIN_TOTAL = 200
@@ -2061,7 +2073,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.22.3"
+    plugin_version = "1.22.4"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -4158,7 +4170,8 @@ class EcodePlugin(MCPPlugin):
 
         `page` counts scan windows of SCOPE_SCAN_PAGES upstream pages, not
         single upstream pages. The query sent upstream is the caller's,
-        unmodified, as everywhere else.
+        as everywhere else (see _phrase_colons_to_spaces for the one
+        rewrite).
         """
         scope = await self._resolve_scope(within)
         hits, query_total, max_pages = await self._scan_hits(query, page)
@@ -4212,7 +4225,16 @@ class EcodePlugin(MCPPlugin):
                 continue
             seen.add(shown.lower())
             body = r"\W+".join(re.escape(w) for w in words)
-            tail = r"\w*" if prefix else r"(?!\w)"
+            if prefix:
+                tail = r"\w*"
+            elif len(words) == 1 and QUERY_SECTION_NUMBER_RE.fullmatch(
+                words[0]
+            ):
+                # "10.20.041" is there when the text says "10.20.041A",
+                # but not in "10.20.0415" or "10.20.041.5" (other numbers).
+                tail = r"(?!\d|\.\d|(?-i:[a-z]))"
+            else:
+                tail = r"(?!\w)"
             out.append(
                 (shown, re.compile(r"(?<!\w)" + body + tail, re.IGNORECASE))
             )
@@ -4456,9 +4478,7 @@ class EcodePlugin(MCPPlugin):
         title_caveat = self._title_number_caveat(query)
         if title_caveat:
             entries.append(title_caveat)
-        proximity_caveat = self._proximity_caveat(query)
-        if proximity_caveat:
-            entries.append(proximity_caveat)
+        entries.extend(self._query_form_caveats(query))
 
         lines = [summary, ""] if kept else [summary]
         hit_lines, rows = self._render_hits(kept, 1)
@@ -5045,9 +5065,33 @@ class EcodePlugin(MCPPlugin):
             )
         return text, structured
 
+    @staticmethod
+    def _phrase_colons_to_spaces(query: str) -> str:
+        """The query as sent upstream: a colon inside a quoted phrase is
+        written as a space.
+
+        The publisher's search splits words at a colon anyway, but it also
+        reads the colon as field syntax, and then a quoted phrase later in
+        the query is lost: '"8:00 a.m." OR "5:00 p.m."' returns nothing
+        though each phrase alone matches. With a space the phrase matches
+        the same text and the rest of the query survives. A colon outside
+        quotes (title:word) and an unclosed quote are left as written."""
+        parts = (query or "").split('"')
+        if len(parts) < 3:
+            return query
+        closed = len(parts) - 1 if len(parts) % 2 else len(parts) - 2
+        for i in range(1, closed + 1, 2):
+            if ":" in parts[i]:
+                parts[i] = parts[i].replace(":", " ")
+        return '"'.join(parts)
+
     async def _search(self, query: str, page: int) -> Dict[str, Any]:
         return await self._get_recent_json(
-            self._cust_path("/search"), params={"query": query, "page": page}
+            self._cust_path("/search"),
+            params={
+                "query": self._phrase_colons_to_spaces(query),
+                "page": page,
+            },
         )
 
     async def _get_toc(self) -> Dict[str, Any]:
@@ -5174,9 +5218,7 @@ class EcodePlugin(MCPPlugin):
         title_caveat = self._title_number_caveat(query)
         if title_caveat:
             entries.append(title_caveat)
-        proximity_caveat = self._proximity_caveat(query)
-        if proximity_caveat:
-            entries.append(proximity_caveat)
+        entries.extend(self._query_form_caveats(query))
 
         caveats, caveat_lines = self._caveats(entries)
         return "\n".join([summary] + caveat_lines), {
@@ -5255,7 +5297,9 @@ class EcodePlugin(MCPPlugin):
         self, data: Dict[str, Any], query: str = "", page: int = 0
     ) -> tuple:
         results = data.get("results", []) or []
-        query = data.get("query") or query
+        # The caller's own words: the upstream echoes the query as it was
+        # sent, which is not always as it was written.
+        query = query or data.get("query") or ""
         page = self._as_int(data.get("page", page))
         max_pages = self._as_int(data.get("maxPages", 1), default=1)
 
@@ -5316,9 +5360,7 @@ class EcodePlugin(MCPPlugin):
         title_caveat = self._title_number_caveat(query)
         if title_caveat:
             entries.append(title_caveat)
-        proximity_caveat = self._proximity_caveat(query)
-        if proximity_caveat:
-            entries.append(proximity_caveat)
+        entries.extend(self._query_form_caveats(query))
 
         caveats, caveat_lines = self._caveats(entries)
         lines.extend(caveat_lines)
@@ -5888,6 +5930,93 @@ class EcodePlugin(MCPPlugin):
                 else ""
             ),
         )
+
+    @staticmethod
+    def _and_or_caveat(query: str) -> Optional[tuple]:
+        """AND beside OR (written, or implied by a space) with no
+        parentheses between them: the publisher's search then requires
+        the ANDed terms and treats the others as optional, so
+        'a OR b AND c' returns what 'b AND c' returns. Attached with or
+        without hits, because nothing else in the result would say so."""
+        tokens = QUERY_TOKEN_RE.findall(
+            QUERY_PHRASE_TOKEN_RE.sub(" T ", query or "")
+        )
+        # One entry per open parenthesis: [has AND, has OR, term just seen]
+        groups: List[List[bool]] = [[False, False, False]]
+        mixed = False
+
+        def term(group: List[bool], counts: bool = True) -> None:
+            if group[2] and counts:
+                group[1] = True  # two terms side by side are ORed
+            group[2] = True
+
+        for token in tokens:
+            group = groups[-1]
+            upper = token.upper()
+            if token == "(":
+                term(group)
+                groups.append([False, False, False])
+            elif token == ")":
+                mixed = mixed or (group[0] and group[1])
+                if len(groups) > 1:
+                    groups.pop()
+            elif upper == "AND":
+                group[0], group[2] = True, False
+            elif upper == "OR":
+                group[1], group[2] = True, False
+            elif upper == "NOT":
+                group[2] = False
+            else:
+                # +term and -term carry their own operator.
+                term(group, counts=token[0] not in "+-")
+        mixed = mixed or any(g[0] and g[1] for g in groups)
+        if not mixed:
+            return None
+        return (
+            CAVEAT_AND_OR_UNGROUPED,
+            "This query joins terms with both AND and OR (a space between "
+            "two terms also means OR) without parentheses around the OR "
+            "group. The publisher's search then requires only the terms "
+            "joined by AND and treats the others as optional: 'a OR b AND "
+            "c' returns what 'b AND c' returns, so sections matching only "
+            "an OR term are NOT in this result, and it can be empty though "
+            "the OR terms match. Put the alternatives in parentheses: "
+            "(a OR b) AND c.",
+        )
+
+    @staticmethod
+    def _field_phrase_caveat(query: str) -> Optional[tuple]:
+        """A quoted phrase with a field (title:"...") followed by a quoted
+        phrase without one: the publisher's search loses the later phrase
+        and returns nothing, too little or unrelated hits. Attached with
+        or without hits."""
+        found = FIELD_PHRASE_RE.search(query or "")
+        if not found:
+            return None
+        if '"' not in FIELD_PHRASE_RE.sub("", query[found.end():]):
+            return None
+        return (
+            CAVEAT_FIELD_PHRASE_FIRST,
+            f"This query has {found.group(0)} before another quoted "
+            "phrase. The publisher's search misreads that order: it can "
+            "return nothing, too few hits or unrelated ones, so do not "
+            "rely on this result. Write the plain quoted phrases first "
+            'and the title:"..." phrase last ("night shift" OR '
+            'title:"swing shift"), or run two searches.',
+        )
+
+    def _query_form_caveats(self, query: str) -> List[tuple]:
+        """Notes on how the publisher's search read the query, where that
+        differs from how it is written."""
+        return [
+            caveat
+            for caveat in (
+                self._proximity_caveat(query),
+                self._and_or_caveat(query),
+                self._field_phrase_caveat(query),
+            )
+            if caveat
+        ]
 
     @staticmethod
     def _quoted_wildcard_caveat(query: str) -> Optional[tuple]:

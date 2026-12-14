@@ -54,6 +54,22 @@ and must be written without quotes (`indemnif*`, not `"indemnif*"`).
 "snow" AND "sidewalk" AND "occupant"     → 4 sections, led by § 24.80.090
 ```
 
+Three habits of eCode360's search are handled here rather than left to the
+caller to discover:
+
+- `AND` beside `OR` needs parentheses. Without them only the `AND` terms are
+  required (`fence OR hedge AND height` returns what `hedge AND height`
+  returns). The query is sent as written and the result carries the caveat
+  `and_or_without_parentheses`.
+- A colon inside a quoted phrase makes a later quoted phrase vanish
+  (`"8:00 a.m." OR "5:00 p.m."` returns nothing, though each phrase alone
+  matches). The server sends such a colon as a space, which matches the same
+  text. This is the only change it makes to a query; the result still shows
+  the query as written.
+- A `title:"..."` phrase before a plain quoted phrase is misread. The result
+  carries the caveat `field_phrase_before_phrase`; write the plain phrases
+  first.
+
 `within` limits the results to one part of the code. It accepts what
 `get_section` accepts: `Title 9`, `Chapter 9.28`, a section number, or a guid
 from the table of contents. It also accepts the parts of the code that are
@@ -453,6 +469,8 @@ code and a message. The ones seen most often:
 | `node_too_large` | A whole chapter or title exceeded 200,000 characters and was cut; read its parts individually |
 | `wildcard_in_quotes` | An empty search had a `*` inside double quotes; a quoted wildcard often matches nothing, so the message suggests the unquoted form |
 | `proximity_ignored` | The query used `"a b"~N`. eCode360 has no proximity search, so the phrase was matched exactly; the message suggests the words joined with `AND` |
+| `and_or_without_parentheses` | The query joins terms with both `AND` and `OR` (a space also means `OR`) with no parentheses around the `OR` group. eCode360 then requires only the `AND` terms, so `a OR b AND c` returns what `b AND c` returns; the message says to write `(a OR b) AND c` |
+| `field_phrase_before_phrase` | A `title:"..."` phrase comes before a plain quoted phrase. eCode360 misreads that order (nothing, too few or unrelated hits); the message says to put the plain phrases first |
 | `title_attachments` | A note in the section says something is "included as an attachment to this title"; the title's PDFs are listed in `title_attachments` |
 | `ordinance_pdf` | `read_attachment` read an ordinance PDF: it is not code text, and extraction loses the marks that show deleted language |
 | `find_incomplete` | `read_attachment` with `find`: only part of the document has been searched so far; call again from `next_page` |

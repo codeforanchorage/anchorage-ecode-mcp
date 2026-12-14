@@ -805,6 +805,40 @@ try:
 except Exception as e:
     check("find_references: `within` is refused", False, repr(e))
 
+# A colon inside a quoted phrase does not cost the phrases after it.
+try:
+    r = call_tool("search_code", {"query": '"8:00 a.m." OR "5:00 p.m."'})
+    sc = structured_of(r) or {}
+    ok, why = conforms("ecode__search_code", sc)
+    check(
+        "search_code: two quoted times joined by OR both match",
+        ok and (sc.get("total_count") or 0) >= 10,
+        why or f"total_count={sc.get('total_count')}",
+    )
+except Exception as e:
+    check(
+        "search_code: two quoted times joined by OR both match",
+        False,
+        repr(e),
+    )
+
+# AND beside OR without parentheses is pointed out.
+try:
+    r = call_tool("search_code", {"query": "fence OR hedge AND height"})
+    sc = structured_of(r) or {}
+    codes = [c.get("code") for c in sc.get("caveats") or []]
+    check(
+        "search_code: AND beside OR without parentheses is noted",
+        "and_or_without_parentheses" in codes,
+        f"caveats={codes}",
+    )
+except Exception as e:
+    check(
+        "search_code: AND beside OR without parentheses is noted",
+        False,
+        repr(e),
+    )
+
 # A regulations title is accepted by its number alone.
 try:
     r = call_tool("search_code", {"query": "fee", "within": "R21"})

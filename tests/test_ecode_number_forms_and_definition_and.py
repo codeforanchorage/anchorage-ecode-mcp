@@ -127,12 +127,19 @@ class TestTermAndMeans:
         validate(sc, SEARCH_OUTPUT_SCHEMA)
 
         assert sc["rows"] == [] and sc["total_count"] == 0
-        assert _codes(sc) == [CAVEAT_NO_MATCH_IN_CODE, CAVEAT_DEFINITION_LOOKUP]
+        # 'AND shall mean' leaves "mean" outside the AND, which gets its
+        # own note; the definition lookup does not depend on it.
+        assert [
+            c for c in _codes(sc) if c != "and_or_without_parentheses"
+        ] == [CAVEAT_NO_MATCH_IN_CODE, CAVEAT_DEFINITION_LOOKUP]
         assert sc["related_definitions"][0]["defined_in"] == "3.70.010"
         assert "means a collective bargaining agreement" in text
         # nothing to relax: the terms were already joined with AND
         assert "relaxed_match" not in sc
-        assert "why the query did not match" in sc["caveats"][1]["message"]
+        assert "why the query did not match" in next(
+            c["message"] for c in sc["caveats"]
+            if c["code"] == CAVEAT_DEFINITION_LOOKUP
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
