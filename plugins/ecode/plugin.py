@@ -482,6 +482,15 @@ CAVEAT_LIST_POSITION_INFERRED = "list_position_inferred"
 CAVEAT_TITLE_ATTACHMENTS = "title_attachments"
 CAVEAT_SUBSECTION_OF_SECTION = "subsection_read_as_whole_section"
 CAVEAT_SUBSECTION_ONLY = "subsection_only"
+CAVEAT_SECTION_TEXT_CONTINUED = "section_text_continued"
+# A subsection written in parentheses after a number: "(B)(2)".
+PAREN_SUBSECTION_RE = re.compile(
+    r"^(.*?\d)\s*((?:\([A-Za-z0-9]{1,5}\)\s*)+)$"
+)
+# Occurrences shown from one long paragraph, and the room each gets.
+SECTION_FIND_WINDOWS = 4
+SECTION_FIND_WINDOW_CHARS = 420
+SECTION_FIND_WINDOW_BEFORE = 120
 CAVEAT_SECTION_FIND = "section_find"
 CAVEAT_FIND_NO_MATCH = "find_no_match"
 CAVEAT_FIND_MORE_MATCHES = "find_more_matches"
@@ -1149,9 +1158,10 @@ _SECTION_FIND_SCHEMA = {
                     "text": {
                         "type": "string",
                         "description": (
-                            "The paragraph's own text, or the part of a "
-                            "long one around the first match. What is "
-                            "nested under it is not included."
+                            "The paragraph's own text, or the parts of "
+                            "a long one around its matches (up to four, "
+                            "one per line). What is nested under it is "
+                            "not included."
                         ),
                     },
                     "complete": {"type": "boolean"},
@@ -2159,7 +2169,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.23.0"
+    plugin_version = "1.23.1"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -3225,8 +3235,9 @@ class EcodePlugin(MCPPlugin):
                 # section number".
                 raise ToolInputError(
                     f"{name} {guid!r} is a PDF attachment, not a code "
-                    "section, so it has no guid. Pass the `url` of that "
-                    "search result to read_attachment instead."
+                    "section, so it has no guid. Pass its `url`, as the "
+                    "search result or the section's attachment list gave "
+                    "it, to read_attachment instead."
                 )
             raise ToolInputError(
                 f"{name} must be an alphanumeric node id such as '49401992' "
@@ -3326,6 +3337,7 @@ class EcodePlugin(MCPPlugin):
         `raw` is a guid or a section number, as get_section accepts.
         """
         raw = await self._named_guid(raw) or raw
+        raw = self._plain_subsection_ref(raw)
         parsed = self._parse_ref(raw)
         if parsed:
             kind, number, charter_only = parsed
@@ -3424,6 +3436,23 @@ class EcodePlugin(MCPPlugin):
         return await self._with_parts(data), resolved_from
 
     # ── One subsection of a section ─────────────────────────────────────
+
+    @staticmethod
+    def _plain_subsection_ref(raw: Any) -> Any:
+        """'9.28.019(B)(2)' as the code writes it, '9.28.019B.2'.
+
+        People, and other codes, put a subsection in parentheses. A level
+        that is a number directly after the section number is a further
+        part of that number ('23.10.104(15)' is 23.10.104.15). Anything
+        else is returned as it came."""
+        if not isinstance(raw, str):
+            return raw
+        found = PAREN_SUBSECTION_RE.match(raw.strip())
+        if not found:
+            return raw
+        levels = SUBSECTION_LEVEL_RE.findall(found.group(2))
+        joint = "." if levels[0].isdigit() else ""
+        return found.group(1) + joint + ".".join(levels)
 
     @staticmethod
     def _level_label(node: Any) -> str:
@@ -5935,7 +5964,9 @@ class EcodePlugin(MCPPlugin):
         # own number, joined by a full stop, not a subsection written
         # straight after it: joined without one, "23.10.104.15" was
         # searched for as "23.10.10415" and nothing ever cited it.
-        if suffix.startswith("."):
+        if suffix.startswith(".") or (
+            suffix.startswith("(") and levels and levels[0].isdigit()
+        ):
             own = 0
             while own < len(levels) and levels[own].isdigit():
                 own += 1
@@ -6067,6 +6098,7 @@ class EcodePlugin(MCPPlugin):
         caveats, caveat_lines = self._caveats(entries)
 
         fines = sum(1 for row in rows if row["kind"] == "fine_or_penalty")
+        own = sum(1 for r in results if isinstance(r, dict)) - len(candidates)
         summary = (
             f"{len(rows)} place(s) citing {number} on page {page + 1} of "
             f"{max_pages}"
@@ -6076,6 +6108,13 @@ class EcodePlugin(MCPPlugin):
                 else ""
             )
             + "."
+            + (
+                # The count of hits is larger than the list: say why.
+                f" ({own} further hit(s) on this page are the section's "
+                "own text, which is not a citation of it.)"
+                if own
+                else ""
+            )
         )
         lines = [summary]
         if rows:
@@ -6686,9 +6725,10 @@ class EcodePlugin(MCPPlugin):
                 )
             )
         elif offset:
+            # Nothing is cut off here: this is the last part.
             entries.append(
                 (
-                    CAVEAT_RENDERED_TEXT_TRUNCATED,
+                    CAVEAT_SECTION_TEXT_CONTINUED,
                     f"The text below is characters {offset + 1:,}-"
                     f"{shown_end:,} of {len(full_body):,}: the end of this "
                     "section, continued from an earlier call. Its start is "
@@ -6905,20 +6945,38 @@ class EcodePlugin(MCPPlugin):
 
         walk(data, None, [], True)
 
-        def passage(text: str, at: int) -> Tuple[str, bool]:
-            if len(text) <= SECTION_FIND_PASSAGE_CHARS:
-                return text, True
-            start = max(0, at - SECTION_FIND_BEFORE)
-            end = min(len(text), start + SECTION_FIND_PASSAGE_CHARS)
+        def window(text: str, start: int, end: int) -> str:
             return (
                 ("... " if start else "")
                 + text[start:end].strip()
-                + (" ..." if end < len(text) else ""),
-                False,
+                + (" ..." if end < len(text) else "")
             )
 
-        def entry(ref, guid, heading, text, count, at) -> Dict[str, Any]:
-            shown, complete = passage(text, at)
+        def passage(text: str, starts: List[int]) -> Tuple[str, bool]:
+            """The paragraph, or the parts of a long one around its
+            matches: one occurrence gets the whole allowance, several
+            share it, each window clear of the one before."""
+            if len(text) <= SECTION_FIND_PASSAGE_CHARS:
+                return text, True
+            if len(starts) == 1:
+                start = max(0, starts[0] - SECTION_FIND_BEFORE)
+                end = min(len(text), start + SECTION_FIND_PASSAGE_CHARS)
+                return window(text, start, end), False
+            windows: List[str] = []
+            covered = -1
+            for at in starts:
+                if at < covered:
+                    continue
+                if len(windows) == SECTION_FIND_WINDOWS:
+                    break
+                start = max(covered, 0, at - SECTION_FIND_WINDOW_BEFORE)
+                end = min(len(text), start + SECTION_FIND_WINDOW_CHARS)
+                windows.append(window(text, start, end))
+                covered = end
+            return "\n   ".join(windows), False
+
+        def entry(ref, guid, heading, text, count, starts) -> Dict[str, Any]:
+            shown, complete = passage(text, starts)
             return {
                 "ref": ref,
                 "guid": guid,
@@ -6933,7 +6991,14 @@ class EcodePlugin(MCPPlugin):
             found = list(phrase.finditer(text))
             if found:
                 matches.append(
-                    entry(ref, guid, heading, text, len(found), found[0].start())
+                    entry(
+                        ref,
+                        guid,
+                        heading,
+                        text,
+                        len(found),
+                        [m.start() for m in found],
+                    )
                 )
         if matches or len(each) < 2:
             return {
@@ -6944,7 +7009,7 @@ class EcodePlugin(MCPPlugin):
             first = [pattern.search(text) for pattern in each]
             if all(first):
                 matches.append(
-                    entry(ref, guid, heading, text, 1, first[0].start())
+                    entry(ref, guid, heading, text, 1, [first[0].start()])
                 )
         return {
             "match": "all_words" if matches else "none",
@@ -7065,7 +7130,13 @@ class EcodePlugin(MCPPlugin):
             lines.append(
                 "   "
                 + match["text"]
-                + ("" if match["complete"] else "   [part of a long paragraph]")
+                + (
+                    ""
+                    if match["complete"]
+                    else "   [part"
+                    + ("s" if "\n" in match["text"] else "")
+                    + " of a long paragraph]"
+                )
             )
         body = "\n".join([summary, ""] + lines if lines else [summary])
         head = [
@@ -8146,7 +8217,9 @@ class EcodePlugin(MCPPlugin):
                     f"is in {display}. The term may be defined for the "
                     "whole code, or in the title that the chapter's own "
                     "definitions section points to: call find_definition "
-                    "without within to see every definition of it."
+                    "without within to see every definition of it. It may "
+                    "also be defined inline in a section: search_code "
+                    f'with "{term}" AND means, and the same within.'
                 )
             else:
                 message = (

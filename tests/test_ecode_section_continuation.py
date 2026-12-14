@@ -90,6 +90,15 @@ def _truncation(sc):
     ]
 
 
+def _continued(sc):
+    """The note on the LAST part of a section: nothing is cut there, so
+    it has its own code (since 1.25.1)."""
+    return [
+        c["message"] for c in sc["caveats"]
+        if c["code"] == "section_text_continued"
+    ]
+
+
 class TestLargerCap:
     def test_cap_covers_the_sections_cut_short_in_prod(self):
         # § 9.28.020 was 27,585 characters and Chapter 7.25 31,586.
@@ -179,7 +188,8 @@ class TestContinuation:
         section = _section("77", 900)
         total = len(section["content"])
         sc, text = await _read(_plugin(section), "77", offset=total - 500)
-        (message,) = _truncation(sc)
+        assert _truncation(sc) == []
+        (message,) = _continued(sc)
         assert "the end of this section" in message
         assert "offset=" not in message
         assert _line_numbers(text)[-1] == 899
@@ -201,7 +211,8 @@ class TestContinuation:
         assert offset == MAX_CONTENT_CHARS
         sc, text = await _read(plugin, "5", offset=offset)
         assert text.endswith("y" * 1234)
-        assert "the end of this section" in _truncation(sc)[0]
+        assert "the end of this section" in _continued(sc)[0]
+        assert _truncation(sc) == []
 
 
 class TestOffsetErrors:

@@ -150,8 +150,9 @@ branch of the section: the result is that subsection and what is nested under
 it, `ref` is the reference as written in the code (`§ 9.28.019B.1`),
 `subsection` gives the path and the section it belongs to, and a
 `subsection_only` caveat says that the rest of the section, its history note
-included, is not shown. The levels may be joined by full stops or run
-together (`B.15`, `B15`), and case is forgiven where it leaves one candidate.
+included, is not shown. The levels may be joined by full stops, run together
+or put in parentheses (`B.15`, `B15`, `(B)(15)`), and case is forgiven where
+it leaves one candidate.
 A subsection the section does not have returns the whole section with a
 `subsection_read_as_whole_section` caveat, as before. `get_sections` reads
 subsections the same way.
@@ -166,8 +167,9 @@ get_section("24.80.090", find="accessible parking")
 Each paragraph (a subsection, a list item, a definition) is searched on its
 own. A match gives the paragraph's reference (`24.80.090B`, which
 `get_section` reads), its guid, how many times the phrase occurs, and the
-paragraph's own text, or the part around the first match when it is longer
-than 900 characters. The phrase is matched as written, ignoring case and
+paragraph's own text. For a paragraph longer than 900 characters it gives
+the part around the match, or, when the phrase occurs several times, up to
+four shorter parts, one per occurrence. The phrase is matched as written, ignoring case and
 spacing; when no paragraph has it and it has several words, the paragraphs
 that contain every word are listed instead with a `find_words_not_phrase`
 caveat. Up to 20 paragraphs are listed (`find_more_matches` says when there
@@ -489,7 +491,8 @@ code and a message. The ones seen most often:
 | Caveat | Meaning |
 | --- | --- |
 | `resolved_from_section_number` | The reference was a number and was resolved to a guid |
-| `rendered_text_truncated` | The text block shows part of the section; the caveat gives the `offset` for the next part, and `length` says which part this is |
+| `rendered_text_truncated` | The text block shows part of the section and more follows; the caveat gives the `offset` for the next part, and `length` says which part this is |
+| `section_text_continued` | The text block is the last part of a section read with `offset`: nothing follows it, and its start is not repeated |
 | `list_position_inferred` | A list was placed after the colon that introduces it, because the API does not say where in the paragraph it sits; check the order at the link |
 | `no_match_in_code` | No section matched the query as written; not proof the text is absent |
 | `ordinance_list_scope` | On every `recent_ordinances` result: what the table covers, that dates are adoption dates, and how to get from an ordinance to its sections |

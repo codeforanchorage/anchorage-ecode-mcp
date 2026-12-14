@@ -821,6 +821,18 @@ try:
 except Exception as e:
     check("get_section: '24.80.090B' is subsection B alone", False, repr(e))
 
+# A subsection written in parentheses is read the same way.
+try:
+    r = call_tool("get_section", {"guid": "9.28.019(B)(1)"})
+    sc = structured_of(r) or {}
+    check(
+        "get_section: '9.28.019(B)(1)' is subsection B.1",
+        (sc.get("subsection") or {}).get("path") == "B.1",
+        f"subsection={sc.get('subsection')}",
+    )
+except Exception as e:
+    check("get_section: '9.28.019(B)(1)' is subsection B.1", False, repr(e))
+
 # find= lists the paragraphs of a section that contain a phrase.
 try:
     r = call_tool(

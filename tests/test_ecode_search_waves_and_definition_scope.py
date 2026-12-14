@@ -225,6 +225,8 @@ class TestDefinitionWithin:
             if c["code"] == CAVEAT_NO_DEFINITION_FOUND
         )
         assert "without within" in note
+        # and the search to try for a definition written inline
+        assert '"vehicle" AND means' in note
 
     @pytest.mark.asyncio
     async def test_unknown_scope_is_a_caller_error(self):
