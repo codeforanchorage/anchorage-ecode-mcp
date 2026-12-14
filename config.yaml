@@ -1,6 +1,6 @@
 ---
 server_name: "Anchorage Municipal Code MCP"
-server_version: "1.24.4"
+server_version: "1.25.0"
 description: "Municipality of Anchorage municipal code (eCode360) MCP server - Safe, conversational, read-only access to the Anchorage Municipal Code: search, browse, and read sections."
 organization: "Municipality of Anchorage"
 
@@ -53,7 +53,11 @@ instructions: |
      such ("Chapter 17.05", "Title 21"). A long section comes back in
      parts: when the result says INCOMPLETE, call get_section again with
      the offset it gives and read every part before quoting, summarizing
-     or saying what the section does not contain. A note that a list's
+     or saying what the section does not contain. To locate words in a
+     long section do not guess an offset: call get_section(guid,
+     find="phrase") for the paragraphs that contain them, each with a
+     reference such as "9.28.019B.1"; get_section with that reference
+     returns that subsection alone. A note that a list's
      position was inferred means: check the order at the ecode360.com link. Quote the controlling language;
      don't paraphrase legal requirements loosely. When you need more than one section, call
      get_sections([...]) once (up to 10 guids or numbers) instead of

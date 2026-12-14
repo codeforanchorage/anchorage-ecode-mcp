@@ -805,6 +805,42 @@ try:
 except Exception as e:
     check("find_references: `within` is refused", False, repr(e))
 
+# One subsection, written after the section number, comes back alone.
+try:
+    r = call_tool("get_section", {"guid": "24.80.090B"})
+    sc = structured_of(r) or {}
+    ok, why = conforms("ecode__get_section", sc)
+    check(
+        "get_section: '24.80.090B' is subsection B alone",
+        ok
+        and (sc.get("subsection") or {}).get("path") == "B"
+        and "unlawful" in (sc.get("text") or "")
+        and "rebuttable presumption" not in (sc.get("text") or ""),
+        why or f"subsection={sc.get('subsection')}",
+    )
+except Exception as e:
+    check("get_section: '24.80.090B' is subsection B alone", False, repr(e))
+
+# find= lists the paragraphs of a section that contain a phrase.
+try:
+    r = call_tool(
+        "get_section", {"guid": "24.80.090", "find": "rebuttable presumption"}
+    )
+    sc = structured_of(r) or {}
+    ok, why = conforms("ecode__get_section", sc)
+    refs = [m.get("ref") for m in (sc.get("find") or {}).get("matches") or []]
+    check(
+        "get_section: find names the paragraph a phrase is in",
+        ok and "24.80.090C" in refs,
+        why or f"refs={refs}",
+    )
+except Exception as e:
+    check(
+        "get_section: find names the paragraph a phrase is in",
+        False,
+        repr(e),
+    )
+
 # A colon inside a quoted phrase does not cost the phrases after it.
 try:
     r = call_tool("search_code", {"query": '"8:00 a.m." OR "5:00 p.m."'})

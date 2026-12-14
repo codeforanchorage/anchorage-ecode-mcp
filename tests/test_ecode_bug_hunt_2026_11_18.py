@@ -159,10 +159,12 @@ SECTION = {"id": "49350138", "number": "§ 9.28.019",
 
 
 class TestSubsectionReference:
-    @pytest.mark.parametrize("asked, sub", [("9.28.019B.2", "B.2"), ("§ 9.28.019B", "B")])
+    @pytest.mark.parametrize("asked, sub", [("9.28.019B.2", "B.2"), ("§ 9.28.019C", "C")])
     @pytest.mark.asyncio
     async def test_subsection_number_reads_its_section(self, plugin, asked, sub):
-        """A fine schedule cites '§ 9.28.019B.2'; get_section refused it."""
+        """A fine schedule cites '§ 9.28.019B.2'; get_section refused it.
+        (Since 1.25.0 a subsection the section does have is returned on
+        its own; these two are not in the section as published here.)"""
 
         def upstream(path, params):
             if "/search" in path:

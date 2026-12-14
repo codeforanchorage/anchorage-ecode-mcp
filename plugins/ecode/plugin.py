@@ -481,6 +481,17 @@ CAVEAT_NO_REFERENCES_FOUND = "no_references_found"
 CAVEAT_LIST_POSITION_INFERRED = "list_position_inferred"
 CAVEAT_TITLE_ATTACHMENTS = "title_attachments"
 CAVEAT_SUBSECTION_OF_SECTION = "subsection_read_as_whole_section"
+CAVEAT_SUBSECTION_ONLY = "subsection_only"
+CAVEAT_SECTION_FIND = "section_find"
+CAVEAT_FIND_NO_MATCH = "find_no_match"
+CAVEAT_FIND_MORE_MATCHES = "find_more_matches"
+# get_section(find=...): passages listed, and how much of a long one.
+SECTION_FIND_LISTED = 20
+SECTION_FIND_PASSAGE_CHARS = 900
+SECTION_FIND_BEFORE = 250
+# One level of a subsection reference: letters or digits ("B", "15",
+# "iii"), however the levels are joined ("B.15", "(B)(15)", "B15").
+SUBSECTION_LEVEL_RE = re.compile(r"[A-Za-z]+|\d+")
 CAVEAT_DEFINITION_LOOKUP = "definition_lookup"
 CAVEAT_RELAXED_MATCH = "relaxed_match"
 CAVEAT_OUTLINE_DEPTH_LIMITED = "outline_depth_limited"
@@ -1080,6 +1091,78 @@ _HISTORY_SCHEMA = {
     "required": ["entries", "latest_date", "latest_citation"],
 }
 
+_SUBSECTION_SCHEMA = {
+    "type": ["object", "null"],
+    "description": (
+        "Set when a subsection was asked for by reference "
+        "('9.28.019B.1') and found: this result is that subsection "
+        "and what is under it, not the whole section."
+    ),
+    "properties": {
+        "path": {
+            "type": "string",
+            "description": "The subsection within its section, e.g. 'B.15'.",
+        },
+        "section_guid": {"type": "string"},
+        "section_ref": {"type": ["string", "null"]},
+    },
+    "required": ["path", "section_guid", "section_ref"],
+}
+
+_SECTION_FIND_SCHEMA = {
+    "type": ["object", "null"],
+    "description": (
+        "Set when `find` was passed: the paragraphs of the section that "
+        "contain the phrase. `text` then holds those passages, not the "
+        "section."
+    ),
+    "properties": {
+        "query": {"type": "string"},
+        "match": {
+            "type": "string",
+            "enum": ["phrase", "all_words", "none"],
+            "description": (
+                "phrase: the words as written, in a row. all_words: no "
+                "paragraph has the phrase; these have every word of it."
+            ),
+        },
+        "total_matches": {
+            "type": "integer",
+            "description": "Paragraphs that match, listed or not.",
+        },
+        "matches": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "The paragraph as a reference get_section "
+                            "accepts ('9.28.019B.1'); null when it has "
+                            "no label of its own."
+                        ),
+                    },
+                    "guid": {"type": ["string", "null"]},
+                    "heading": {"type": ["string", "null"]},
+                    "count": {"type": "integer"},
+                    "text": {
+                        "type": "string",
+                        "description": (
+                            "The paragraph's own text, or the part of a "
+                            "long one around the first match. What is "
+                            "nested under it is not included."
+                        ),
+                    },
+                    "complete": {"type": "boolean"},
+                },
+                "required": ["ref", "guid", "count", "text", "complete"],
+            },
+        },
+    },
+    "required": ["query", "match", "total_matches", "matches"],
+}
+
 SECTION_OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -1104,6 +1187,8 @@ SECTION_OUTPUT_SCHEMA = {
         "attachments": _ATTACHMENTS_SCHEMA,
         "title_attachments": _TITLE_ATTACHMENTS_SCHEMA,
         "parts": _PARTS_SCHEMA,
+        "subsection": _SUBSECTION_SCHEMA,
+        "find": _SECTION_FIND_SCHEMA,
         "is_pdf": {"type": "boolean"},
         "code_last_updated": _CODE_LAST_UPDATED_SCHEMA,
         "caveats": _CAVEAT_SCHEMA,
@@ -1156,6 +1241,7 @@ SECTIONS_OUTPUT_SCHEMA = {
                     "attachments": _ATTACHMENTS_SCHEMA,
                     "title_attachments": _TITLE_ATTACHMENTS_SCHEMA,
                     "parts": _PARTS_SCHEMA,
+                    "subsection": _SUBSECTION_SCHEMA,
                     "is_pdf": {"type": "boolean"},
                     "caveats": _CAVEAT_SCHEMA,
                 },
@@ -2073,7 +2159,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.22.4"
+    plugin_version = "1.23.0"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -2336,7 +2422,14 @@ class EcodePlugin(MCPPlugin):
                     "section) is in the header of every part, so there "
                     "is no need to read to the end for it. A section "
                     "that is only a heading lists the sections numbered "
-                    "under it, which hold its text."
+                    "under it, which hold its text. To read ONE "
+                    "subsection, add it to the number ('9.28.019B.1'): "
+                    "that subsection and what is under it come back "
+                    "instead of the whole section. To locate words in a "
+                    "long section, pass `find`: the paragraphs that "
+                    "contain the phrase are returned, each with the "
+                    "reference to read it by, so there is no need to "
+                    "guess an offset or read the whole section."
                 ),
                 input_schema={
                     "type": "object",
@@ -2345,9 +2438,21 @@ class EcodePlugin(MCPPlugin):
                             "type": "string",
                             "description": (
                                 "Section/node guid (e.g. '49422044'), a "
-                                "section number (e.g. '21.05.010'), or "
+                                "section number (e.g. '21.05.010'), one "
+                                "subsection of it ('9.28.019B.1'), or "
                                 "'Chapter 17.05' / 'Title 21'"
                             ),
+                        },
+                        "find": {
+                            "type": "string",
+                            "description": (
+                                "A word, phrase or section number to "
+                                "locate in this section. Returns the "
+                                "paragraphs that contain it instead of "
+                                "the section text. Not combined with "
+                                "offset."
+                            ),
+                            "maxLength": FIND_MAX_CHARS,
                         },
                         "offset": {
                             "type": "integer",
@@ -2696,6 +2801,21 @@ class EcodePlugin(MCPPlugin):
         finally:
             _call_deadline.reset(token)
 
+    @staticmethod
+    def _find_arg(arguments: Dict[str, Any]) -> str:
+        """`find` with its spaces collapsed; "" when not supplied."""
+        find = arguments.get("find")
+        if find is not None and not isinstance(find, str):
+            raise ToolInputError(f"find must be a string (got {find!r}).")
+        find = " ".join((find or "").split())
+        if len(find) > FIND_MAX_CHARS:
+            raise ToolInputError(
+                f"find is {len(find)} characters; the limit is "
+                f"{FIND_MAX_CHARS}. Pass a word, a short phrase or "
+                "a section number."
+            )
+        return find
+
     def _refuse_misplaced_arguments(
         self, tool_name: str, arguments: Dict[str, Any]
     ) -> None:
@@ -2802,13 +2922,26 @@ class EcodePlugin(MCPPlugin):
                         "the character position to read on from, as given "
                         "in a rendered_text_truncated note."
                     )
+                find = self._find_arg(arguments)
+                if find and offset:
+                    raise ToolInputError(
+                        "find and offset cannot be combined: find lists "
+                        "the paragraphs of the whole section that contain "
+                        "the phrase. Call get_section with find alone, or "
+                        "with offset alone to read on."
+                    )
                 (data, resolved_from), updated = await asyncio.gather(
                     self._fetch_section(arguments.get("guid")),
                     self._code_last_updated(),
                 )
-                text, structured = self._format_content(
-                    data, resolved_from=resolved_from, offset=offset
-                )
+                if find:
+                    text, structured = self._format_section_find(
+                        data, resolved_from, find
+                    )
+                else:
+                    text, structured = self._format_content(
+                        data, resolved_from=resolved_from, offset=offset
+                    )
                 return self._ok(
                     *self._with_code_date(text, structured, updated)
                 )
@@ -2954,18 +3087,7 @@ class EcodePlugin(MCPPlugin):
                     raise ToolInputError(
                         f"layout must be true or false (got {layout!r})."
                     )
-                find = arguments.get("find")
-                if find is not None and not isinstance(find, str):
-                    raise ToolInputError(
-                        f"find must be a string (got {find!r})."
-                    )
-                find = " ".join((find or "").split())
-                if len(find) > FIND_MAX_CHARS:
-                    raise ToolInputError(
-                        f"find is {len(find)} characters; the limit is "
-                        f"{FIND_MAX_CHARS}. Pass a word, a short phrase or "
-                        "a section number."
-                    )
+                find = self._find_arg(arguments)
                 if find:
                     entry = await self._attachment_page_texts(url)
                     if page > entry["page_count"]:
@@ -3271,8 +3393,25 @@ class EcodePlugin(MCPPlugin):
                     self._cust_path(f"/code/content/{quote(fresh, safe='')}")
                 )
             if subsection:
-                # A copy: cached responses are shared and read-only.
-                data = {**data, "_subsection": subsection}
+                found = self._subsection_node(data, subsection)
+                if found:
+                    node, path = found
+                    section_ref = (data.get("number") or "").strip()
+                    if kind is None and not charter_only:
+                        resolved_from = f"{number}{path}"
+                    # A copy: cached responses are shared and read-only.
+                    data = {
+                        **node,
+                        "number": f"{section_ref}{path}",
+                        "title": data.get("title"),
+                        "_subsection_of": {
+                            "path": path,
+                            "section_guid": str(data.get("id") or ""),
+                            "section_ref": section_ref or None,
+                        },
+                    }
+                else:
+                    data = {**data, "_subsection": subsection}
             data = await self._with_title_attachments(data)
             return await self._with_parts(data), resolved_from
         else:
@@ -3283,6 +3422,59 @@ class EcodePlugin(MCPPlugin):
         )
         data = await self._with_title_attachments(data)
         return await self._with_parts(data), resolved_from
+
+    # ── One subsection of a section ─────────────────────────────────────
+
+    @staticmethod
+    def _level_label(node: Any) -> str:
+        """A content node's own label without its punctuation: 'B.' and
+        '(B)' are both 'B'."""
+        if not isinstance(node, dict):
+            return ""
+        return "".join(
+            SUBSECTION_LEVEL_RE.findall((node.get("number") or "").strip())
+        )
+
+    @classmethod
+    def _subsection_node(
+        cls, data: Dict[str, Any], subsection: str
+    ) -> Optional[Tuple[Dict[str, Any], str]]:
+        """(the node of `data` that subsection 'B.15.h' names, its path as
+        the code writes it), or None when a level of it is not there.
+
+        The content of a section is a tree of its subsections, each with
+        its own label, so one subsection is a branch of what was already
+        fetched. A level is matched as written, then without regard to
+        case when that leaves one candidate."""
+        levels = SUBSECTION_LEVEL_RE.findall(subsection or "")
+        if not levels:
+            return None
+        node, path, at = data, [], 0
+        while at < len(levels):
+            children = [
+                c for c in node.get("children") or [] if isinstance(c, dict)
+            ]
+            chosen, used = None, 0
+            # A label can be a number and a letter together ("1A").
+            for width in (2, 1):
+                wanted = "".join(levels[at:at + width])
+                if len(levels[at:at + width]) < width:
+                    continue
+                exact = [c for c in children if cls._level_label(c) == wanted]
+                loose = [
+                    c
+                    for c in children
+                    if cls._level_label(c).lower() == wanted.lower()
+                ]
+                pick = exact or loose
+                if len(pick) == 1:
+                    chosen, used = pick[0], width
+                    break
+            if chosen is None:
+                return None
+            path.append(cls._level_label(chosen))
+            node, at = chosen, at + used
+        return node, ".".join(path)
 
     # ── A heading section and its parts ─────────────────────────────────
 
@@ -3520,9 +3712,11 @@ class EcodePlugin(MCPPlugin):
         if not self._mentions_title_attachment(data):
             return data
         try:
-            title = self._title_of(
-                await self._get_toc(), str(data.get("id") or "")
-            )
+            # A subsection is not in the outline; its section is.
+            outline_guid = (data.get("_subsection_of") or {}).get(
+                "section_guid"
+            ) or str(data.get("id") or "")
+            title = self._title_of(await self._get_toc(), outline_guid)
             if not title:
                 return data
             index = await self._title_attachment_index()
@@ -6414,6 +6608,23 @@ class EcodePlugin(MCPPlugin):
                 )
             )
 
+        subsection_of = data.get("_subsection_of")
+        if subsection_of:
+            whole = (subsection_of.get("section_ref") or "").replace(
+                "§", ""
+            ).strip() or subsection_of["section_guid"]
+            entries.append(
+                (
+                    CAVEAT_SUBSECTION_ONLY,
+                    f"This is subsection {subsection_of['path']} of "
+                    f"{subsection_of.get('section_ref') or 'its section'} "
+                    "ONLY, with what is nested under it. The rest of the "
+                    "section, including its history note and anything "
+                    "that qualifies this subsection from elsewhere in "
+                    "the section, is not shown: call get_section with "
+                    f"'{whole}' for the whole section.",
+                )
+            )
         if data.get("_subsection"):
             entries.append(
                 (
@@ -6612,9 +6823,275 @@ class EcodePlugin(MCPPlugin):
             "attachments": attachment_list,
             "title_attachments": title_attachments,
             "parts": parts,
+            "subsection": dict(subsection_of) if subsection_of else None,
+            "find": None,
             "is_pdf": is_pdf,
             "caveats": caveats,
         }
+
+    # ── Finding words inside a section ──────────────────────────────────
+
+    @classmethod
+    def _find_in_section(
+        cls, data: Dict[str, Any], query: str
+    ) -> Dict[str, Any]:
+        """The paragraphs under `data` whose own text contains `query`.
+
+        Each node of a section's content is one paragraph (a subsection,
+        a list item, a definition) with its own label, so a match is
+        reported as the paragraph it is in rather than as a position in
+        the rendered text. The phrase as written first (case and spacing
+        ignored); failing that, for several words, the paragraphs that
+        have every word."""
+        words = query.split()
+        phrase = re.compile(
+            r"\s+".join(re.escape(w) for w in words), re.IGNORECASE
+        )
+        each = [
+            re.compile(rf"(?<!\w){re.escape(w)}(?!\w)", re.IGNORECASE)
+            for w in sorted(set(w.lower() for w in words), key=len, reverse=True)
+        ]
+        top_title = (data.get("title") or "").strip()
+        nodes: List[tuple] = []
+
+        def walk(
+            node: Any, base: Optional[str], labels: List[str], top: bool
+        ) -> None:
+            if not isinstance(node, dict):
+                return
+            label = cls._level_label(node)
+            of = node.get("_subsection_of") if top else None
+            if of:
+                # One subsection was asked for: name what is under it
+                # from its section, as the code does.
+                base = (of.get("section_ref") or "").replace("§", "").strip()
+                labels = of["path"].split(".")
+            elif node.get("type") == "section":
+                # References are built on a section's number, and only
+                # on one get_section reads back ("7.40.020", not
+                # "Section 4.01" of the Charter).
+                number = (node.get("number") or "").replace("§", "").strip()
+                base = number if QUERY_SECTION_NUMBER_RE.fullmatch(number) else None
+                labels = [] if base else None
+            elif top:
+                # A subsection read by its guid: its section is unknown.
+                base, labels = None, None
+            elif label and base and labels is not None:
+                labels = labels + [label]
+            else:
+                # No label of its own (a definition, a table row): what
+                # is under it cannot be named by reference either.
+                labels = None
+            text = " ".join((node.get("content") or "").split())
+            if text:
+                ref = None
+                if base and labels is not None:
+                    ref = base + ".".join(labels)
+                title = (node.get("title") or "").strip()
+                nodes.append(
+                    (
+                        ref,
+                        str(node.get("id") or "") or None,
+                        title
+                        if title
+                        and not cls._same_heading(title, top_title)
+                        and not text.startswith(title)
+                        else None,
+                        text,
+                    )
+                )
+            for child in node.get("children") or []:
+                walk(child, base, labels, False)
+
+        walk(data, None, [], True)
+
+        def passage(text: str, at: int) -> Tuple[str, bool]:
+            if len(text) <= SECTION_FIND_PASSAGE_CHARS:
+                return text, True
+            start = max(0, at - SECTION_FIND_BEFORE)
+            end = min(len(text), start + SECTION_FIND_PASSAGE_CHARS)
+            return (
+                ("... " if start else "")
+                + text[start:end].strip()
+                + (" ..." if end < len(text) else ""),
+                False,
+            )
+
+        def entry(ref, guid, heading, text, count, at) -> Dict[str, Any]:
+            shown, complete = passage(text, at)
+            return {
+                "ref": ref,
+                "guid": guid,
+                "heading": heading,
+                "count": count,
+                "text": shown,
+                "complete": complete,
+            }
+
+        matches: List[Dict[str, Any]] = []
+        for ref, guid, heading, text in nodes:
+            found = list(phrase.finditer(text))
+            if found:
+                matches.append(
+                    entry(ref, guid, heading, text, len(found), found[0].start())
+                )
+        if matches or len(each) < 2:
+            return {
+                "match": "phrase" if matches else "none",
+                "matches": matches,
+            }
+        for ref, guid, heading, text in nodes:
+            first = [pattern.search(text) for pattern in each]
+            if all(first):
+                matches.append(
+                    entry(ref, guid, heading, text, 1, first[0].start())
+                )
+        return {
+            "match": "all_words" if matches else "none",
+            "matches": matches,
+        }
+
+    def _format_section_find(
+        self, data: Dict[str, Any], resolved_from: Optional[str], query: str
+    ) -> tuple:
+        """get_section(find=...): the header of the section and the
+        paragraphs that contain the phrase, in place of its text."""
+        _text, base = self._format_content(data, resolved_from=resolved_from)
+        ref = base["ref"]
+        name = ref or base["title"] or "this section"
+        # What the caller passed reads the same node again; so does its guid.
+        whole = resolved_from or base["guid"]
+        found = self._find_in_section(data, query)
+        matches = found["matches"]
+        listed = matches[:SECTION_FIND_LISTED]
+
+        # Notes about the text of the section do not apply to a listing.
+        dropped = {CAVEAT_RENDERED_TEXT_TRUNCATED, CAVEAT_LIST_POSITION_INFERRED}
+        entries = [
+            (c["code"], c["message"])
+            for c in base["caveats"]
+            if c["code"] not in dropped
+        ]
+        length = base["length"]["text_chars"]
+        if not matches:
+            entries.append(
+                (
+                    CAVEAT_FIND_NO_MATCH,
+                    f'No paragraph of {name} contains "{query}", as a '
+                    "phrase or as separate words. Each paragraph "
+                    "(subsection, list item, definition) is searched on "
+                    "its own, so words spread over two of them are not "
+                    "found together: try a shorter phrase or one "
+                    "distinctive word. This does not show the section "
+                    "is silent on the subject"
+                    + (
+                        f"; its text is {length:,} characters and "
+                        "get_section without find reads it."
+                        if length
+                        else ": it has no text of its own here."
+                    ),
+                )
+            )
+        else:
+            if found["match"] == "all_words":
+                entries.append(
+                    (
+                        CAVEAT_FIND_WORDS_NOT_PHRASE,
+                        f'No paragraph of {name} has "{query}" as a '
+                        "phrase. The paragraphs listed contain every "
+                        "word of it, not necessarily together.",
+                    )
+                )
+            example = next(
+                (
+                    m["ref"] or m["guid"]
+                    for m in listed
+                    if m["guid"] and m["guid"] != base["guid"]
+                ),
+                None,
+            )
+            if len(matches) > len(listed):
+                entries.append(
+                    (
+                        CAVEAT_FIND_MORE_MATCHES,
+                        f"{len(matches)} paragraphs match; the first "
+                        f"{len(listed)} are listed, in the order of the "
+                        "section. Use a more specific phrase to see the "
+                        "others.",
+                    )
+                )
+            entries.append(
+                (
+                    CAVEAT_SECTION_FIND,
+                    f"These are the paragraphs of {name} that contain the "
+                    "words, NOT the whole section: each is one "
+                    "paragraph's own text, without what is nested under "
+                    "it or the sentences around it that may qualify it. "
+                    "Before quoting or relying on one, read it in "
+                    "context: call get_section "
+                    + (
+                        "with its reference or guid (e.g. "
+                        f"'{example}') for that paragraph and what is "
+                        "under it, or "
+                        if example
+                        else ""
+                    )
+                    + f"with '{whole}' for all of {name} "
+                    f"({length:,} characters).",
+                )
+            )
+        caveats, caveat_lines = self._caveats(entries)
+
+        summary = (
+            f'{len(matches)} paragraph(s) of {name} contain "{query}"'
+            if found["match"] != "all_words"
+            else f'{len(matches)} paragraph(s) of {name} contain every '
+            f'word of "{query}"'
+        ) + "."
+        lines: List[str] = []
+        for index, match in enumerate(listed, 1):
+            where = match["ref"] or (
+                f"(no reference of its own; guid {match['guid']})"
+                if match["guid"]
+                else "(no reference of its own)"
+            )
+            if match["ref"] and match["guid"]:
+                where += f"   guid: {match['guid']}"
+            if match["heading"]:
+                where += f"   {match['heading']}"
+            if match["count"] > 1:
+                where += f"   ({match['count']} occurrences)"
+            lines.append(f"{index}. {where}")
+            lines.append(
+                "   "
+                + match["text"]
+                + ("" if match["complete"] else "   [part of a long paragraph]")
+            )
+        body = "\n".join([summary, ""] + lines if lines else [summary])
+        head = [
+            " ".join(p for p in [ref or "", base["title"] or ""] if p).strip()
+            or "(untitled section)",
+            f"guid: {base['guid']}",
+            f"link: {base['url']}" if base["url"] else "",
+        ]
+        text = "\n".join(caveat_lines + [h for h in head if h] + ["", body])
+        structured = {
+            **base,
+            "text": body,
+            "length": {
+                **base["length"],
+                "shown_from": 0,
+                "shown_to": 0,
+            },
+            "find": {
+                "query": query,
+                "match": found["match"],
+                "total_matches": len(matches),
+                "matches": listed,
+            },
+            "caveats": caveats,
+        }
+        return text, structured
 
     @staticmethod
     def _attachment_list(attachments: Any) -> List[Dict[str, str]]:
@@ -7504,6 +7981,7 @@ class EcodePlugin(MCPPlugin):
                         "attachments": [],
                         "title_attachments": [],
                         "parts": [],
+                        "subsection": None,
                         "is_pdf": False,
                         "caveats": [],
                     }

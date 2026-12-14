@@ -134,7 +134,7 @@ under `get_section`) lists those sections as `parts`, with a
 `section_text_in_parts` caveat in place of the usual note that the node is a
 leaf.
 
-### `get_section(guid, offset=0)`
+### `get_section(guid, offset=0, find=None)`
 
 The full text of a section with its nested subsections, the public
 `ecode360.com` link, and a list of any attachments. The `guid` argument accepts:
@@ -142,6 +142,40 @@ The full text of a section with its nested subsections, the public
 - a guid, such as `49422044`
 - a section number, such as `21.05.010` or `§ 21.05.010`
 - a chapter or title reference, such as `Chapter 17.05`, `Ch. 17.05` or `Title 21`
+- one subsection of a section, such as `9.28.019B.1` or `§ 24.80.090B`
+
+**One subsection.** A section's content is a tree of its subsections, each
+with its own label, so a subsection written after the number is read as a
+branch of the section: the result is that subsection and what is nested under
+it, `ref` is the reference as written in the code (`§ 9.28.019B.1`),
+`subsection` gives the path and the section it belongs to, and a
+`subsection_only` caveat says that the rest of the section, its history note
+included, is not shown. The levels may be joined by full stops or run
+together (`B.15`, `B15`), and case is forgiven where it leaves one candidate.
+A subsection the section does not have returns the whole section with a
+`subsection_read_as_whole_section` caveat, as before. `get_sections` reads
+subsections the same way.
+
+**Finding words in a section.** With `find`, the result lists the paragraphs
+of the section that contain the phrase, in place of its text:
+
+```
+get_section("24.80.090", find="accessible parking")
+```
+
+Each paragraph (a subsection, a list item, a definition) is searched on its
+own. A match gives the paragraph's reference (`24.80.090B`, which
+`get_section` reads), its guid, how many times the phrase occurs, and the
+paragraph's own text, or the part around the first match when it is longer
+than 900 characters. The phrase is matched as written, ignoring case and
+spacing; when no paragraph has it and it has several words, the paragraphs
+that contain every word are listed instead with a `find_words_not_phrase`
+caveat. Up to 20 paragraphs are listed (`find_more_matches` says when there
+are more), `find_no_match` says when there are none, and a `section_find`
+caveat reminds the caller that a paragraph out of context is not the section.
+A paragraph without a label of its own has a guid but no reference. `find`
+works on a chapter as well and cannot be combined with `offset`. It reads the
+same content as an ordinary call, so it costs no extra request upstream.
 
 A bare two-part number such as `17.05` can be ambiguous, because the Charter
 has a Section 17.05 and the code has a Chapter 17.05. In that case the tool
@@ -475,7 +509,11 @@ code and a message. The ones seen most often:
 | `ordinance_pdf` | `read_attachment` read an ordinance PDF: it is not code text, and extraction loses the marks that show deleted language |
 | `find_incomplete` | `read_attachment` with `find`: only part of the document has been searched so far; call again from `next_page` |
 | `find_more_pages` | `read_attachment` with `find`: more than 25 pages match; the rest follow from `next_page` |
-| `find_words_not_phrase` | `read_attachment` with `find`: the phrase occurs nowhere; the pages listed contain all of its words, apart |
+| `find_words_not_phrase` | `read_attachment` or `get_section` with `find`: the phrase occurs nowhere; the pages or paragraphs listed contain all of its words, apart |
+| `section_find` | `get_section` with `find`: the result is the paragraphs that contain the phrase, not the section; read one in context before relying on it |
+| `find_no_match` | `get_section` with `find`: no paragraph contains the phrase or all of its words. Not proof the section is silent |
+| `find_more_matches` | `get_section` with `find`: more than 20 paragraphs match and the first 20 are listed |
+| `subsection_only` | A subsection was asked for by reference and found: the result is that subsection and what is under it, not the whole section |
 | `find_snippets` | `read_attachment` with `find`: snippets only locate the phrase; read the page before quoting |
 | `ordinance_pdf_available` | `find_ordinance`: the publisher holds this ordinance as a PDF; the message gives the link |
 | `ordinance_citing_sections` | `find_ordinance`: the table does not list the ordinance, so the sections that cite it were found by search; the message lists them with their citations |
