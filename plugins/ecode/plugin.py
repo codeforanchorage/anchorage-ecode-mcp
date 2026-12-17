@@ -200,6 +200,13 @@ RECENT_CACHE_TOTAL_CHARS = 20_000_000
 _RECENT_CACHE: Dict[
     Tuple[str, str, Tuple[Tuple[str, Any], ...]], Tuple[float, Any, int]
 ] = {}
+# Requests for _RECENT_CACHE that are on their way, by the same key: a
+# second caller of the same path waits for the first instead of sending
+# its own (a batch of three subsections of one section used to fetch the
+# section three times at once). Removed as soon as the request ends.
+_RECENT_INFLIGHT: Dict[
+    Tuple[str, str, Tuple[Tuple[str, Any], ...]], "asyncio.Task[Any]"
+] = {}
 
 # ── Batch reads and definitions ─────────────────────────────────────────
 #
@@ -308,6 +315,10 @@ TITLE_ATTACHMENT_FILE_RE = re.compile(
     r"^[A-Z0-9]+-\S+\s+(.+?)\.pdf$", re.IGNORECASE
 )
 _TITLE_ATTACHMENTS_KEY = "title-attachments"
+_PENDING_ORDINANCES_KEY = "pending-ordinances"
+# Like the title attachments: kept per container and in the shared cache,
+# keyed to the code's date.
+_PENDING_ORDINANCES_SHARED_PATH = "/pending-ordinances"
 # The index is also kept in the shared cache (see SHARED_CACHE_ENV), so a
 # new container does not run the search before its first such read; the
 # search can wait several seconds on eCode360. It lists the code's own
@@ -1652,6 +1663,12 @@ ORDINANCE_ASKED_RE = re.compile(
     r"(?<![\d-])(\d{1,4})\s*[-‐-―]\s*(\d{1,4})(?![\d-])"
     r"\s*(\([A-Za-z0-9 -]{1,8}\))?"
 )
+# An ordinance number passed as `within` ("2026-19", "AO 2026-19(S)",
+# "Ordinance No. 85-8"), to point the caller at find_ordinance.
+WITHIN_ORDINANCE_RE = re.compile(
+    r"(?i)\s*(?:a\.?\s?o\.?|ordinance)?\s*(?:no\.?)?\s*"
+    r"(\d{1,4}\s*-\s*\d{1,4}(?:\s*\([A-Za-z0-9 -]{1,8}\))?)\s*"
+)
 # "AR 2025-94", "ar no. 2025-94", "A.R. 2025-94", "AR2025-94".
 ORDINANCE_RESOLUTION_RE = re.compile(
     r"(?i)(?<![a-z])a\.?r\.?(?=\s*(?:no\.?\s*)?\d)|\bresolution\b"
@@ -2169,7 +2186,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.23.1"
+    plugin_version = "1.23.2"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -3343,42 +3360,53 @@ class EcodePlugin(MCPPlugin):
             kind, number, charter_only = parsed
             shown = " ".join(str(raw).split())
             subsection = None
-            try:
-                guid = await self._resolve_reference(
-                    kind, number, charter_only, shown
+            whole = REFERENCE_NUMBER_RE.match(number)
+            # A tail that starts with a letter ("2.30.030G", "9.28.019B.2")
+            # is a subsection, which neither the outline nor search lists
+            # by number. Asking search first cost an upstream call that
+            # stalls for about 5 s one time in eight, only to be told no:
+            # take the section from the outline straight away. A numeric
+            # tail may be a building-code section of its own
+            # ("23.10.104.13.8"), so it still goes the usual way.
+            early = None
+            if (
+                RESOLVE_SECTIONS_FROM_OUTLINE
+                and kind in (None, KIND_SECTION)
+                and not charter_only
+                and whole
+                and whole.group(2).lstrip(".")[:1].isalpha()
+            ):
+                early = await self._outline_owning_section(
+                    number, whole.group(1)
                 )
-            except ToolInputError:
-                # "9.28.019B.2" is how a fine schedule cites a subsection,
-                # and subsections have no number of their own to look up:
-                # read the section it belongs to and say so.
-                whole = REFERENCE_NUMBER_RE.match(number)
-                if not whole or not whole.group(2) or charter_only:
-                    raise
-                # The section is the longest leading part the outline
-                # lists as one: a building-code section has four or five
-                # parts ("23.10.104.15.1A.1" belongs to 23.10.104.15,
-                # not to the heading 23.10.104).
-                section, guid = whole.group(1), None
-                try:
-                    toc = await self._get_toc()
-                except EcodeAPIError:
-                    toc = None
-                if toc:
-                    for end in range(len(number) - 1, len(section), -1):
-                        if not number[end - 1].isdigit() or number[end].isdigit():
-                            continue
-                        listed = self._outline_matches(
-                            toc, KIND_SECTION, number[:end], False
-                        )
-                        if len(listed) == 1:
-                            section, guid = number[:end], listed[0]["guid"]
-                            break
-                if guid is None:
-                    guid = await self._resolve_reference(
-                        kind, section, charter_only, shown
-                    )
+            if early:
+                section, guid = early
                 subsection = number[len(section):].lstrip(".")
                 number = section
+            else:
+                try:
+                    guid = await self._resolve_reference(
+                        kind, number, charter_only, shown
+                    )
+                except ToolInputError:
+                    # "9.28.019B.2" is how a fine schedule cites a
+                    # subsection, and subsections have no number of their
+                    # own to look up: read the section it belongs to and
+                    # say so.
+                    if not whole or not whole.group(2) or charter_only:
+                        raise
+                    section = whole.group(1)
+                    found = await self._outline_owning_section(
+                        number, section
+                    )
+                    if found:
+                        section, guid = found
+                    else:
+                        guid = await self._resolve_reference(
+                            kind, section, charter_only, shown
+                        )
+                    subsection = number[len(section):].lstrip(".")
+                    number = section
             resolved_from: Optional[str] = (
                 number if kind is None and not charter_only else shown
             )
@@ -3434,6 +3462,36 @@ class EcodePlugin(MCPPlugin):
         )
         data = await self._with_title_attachments(data)
         return await self._with_parts(data), resolved_from
+
+    async def _outline_owning_section(
+        self, number: str, section: str
+    ) -> Optional[Tuple[str, str]]:
+        """(section number, guid) of the section `number` is a part of,
+        from the outline; None when the outline is unavailable, lists
+        the whole `number` itself, or lists no leading part of it once.
+
+        The section is the longest leading part the outline lists as one:
+        a building-code section has four or five parts
+        ("23.10.104.15.1A.1" belongs to 23.10.104.15, not to the heading
+        23.10.104). `section` is the shortest candidate (three parts).
+        """
+        try:
+            toc = await self._get_toc()
+        except EcodeAPIError:
+            return None
+        if not toc:
+            return None
+        if self._outline_matches(toc, KIND_SECTION, number, False):
+            return None
+        for end in range(len(number) - 1, len(section) - 1, -1):
+            if not number[end - 1].isdigit() or number[end].isdigit():
+                continue
+            listed = self._outline_matches(
+                toc, KIND_SECTION, number[:end], False
+            )
+            if len(listed) == 1:
+                return number[:end], listed[0]["guid"]
+        return None
 
     # ── One subsection of a section ─────────────────────────────────────
 
@@ -4257,6 +4315,18 @@ class EcodePlugin(MCPPlugin):
         ):
             guid = within
         else:
+            ordinance = WITHIN_ORDINANCE_RE.fullmatch(within)
+            if ordinance:
+                number = re.sub(r"\s+", "", ordinance.group(1))
+                raise ToolInputError(
+                    f"within {within!r} looks like an ordinance number; "
+                    "within takes a part of the code (a title, chapter, "
+                    "section or guid), not an ordinance. "
+                    f"find_ordinance('{number}') lists the sections that "
+                    "ordinance added, amended or repealed, and "
+                    f"search_code('\"{number}\"') finds the sections whose "
+                    "history cites it."
+                )
             raise ToolInputError(
                 f"within {within!r} is not a title, chapter, section or "
                 "guid." + hint + " The Charter is 'Charter' (one article: "
@@ -5234,11 +5304,33 @@ class EcodePlugin(MCPPlugin):
             path,
             tuple(sorted((params or {}).items())),
         )
-        now = time.monotonic()
         hit = _RECENT_CACHE.get(key)
-        if hit and hit[0] > now:
+        if hit and hit[0] > time.monotonic():
             return hit[1]
+        loop = asyncio.get_running_loop()
+        task = _RECENT_INFLIGHT.get(key)
+        if task is None or task.done() or task.get_loop() is not loop:
+            task = loop.create_task(self._fetch_recent(key, path, params))
+            _RECENT_INFLIGHT[key] = task
+
+            def forget(done: "asyncio.Task[Any]", key: Any = key) -> None:
+                if _RECENT_INFLIGHT.get(key) is done:
+                    del _RECENT_INFLIGHT[key]
+
+            task.add_done_callback(forget)
+        # Shielded: one waiter giving up must not cancel the request the
+        # others are waiting for.
+        return await asyncio.shield(task)
+
+    async def _fetch_recent(
+        self,
+        key: Tuple[str, str, Tuple[Tuple[str, Any], ...]],
+        path: str,
+        params: Optional[Dict[str, Any]],
+    ) -> Any:
+        """One upstream request for _get_recent_json, stored on success."""
         data = await self._get_json(path, params)
+        now = time.monotonic()
         chars = len(json.dumps(data, ensure_ascii=False))
         if chars > RECENT_CACHE_ENTRY_CHARS:
             return data
@@ -9017,9 +9109,82 @@ class EcodePlugin(MCPPlugin):
     # ── Ordinances held as PDFs: adopted, not yet codified ───────────────
 
     async def _pending_ordinances(self) -> Optional[List[Dict[str, str]]]:
-        """[{ordinance, url}] for the ordinances the publisher holds as
-        PDFs (see PENDING_ORDINANCE_QUERY), or None when that could not be
-        checked. It decorates a result and must never fail one."""
+        """[{ordinance, url, ...}] for the ordinances the publisher holds
+        as PDFs (see PENDING_ORDINANCE_QUERY), or None when that could not
+        be checked. It decorates a result and must never fail one."""
+        listed = await self._pending_ordinance_pdfs()
+        if listed is None:
+            return None
+        # Copies: the list is cached and shared, the titles are added here.
+        found: List[Dict[str, Any]] = [dict(row) for row in listed]
+        await self._add_ordinance_titles(found)
+        return found
+
+    async def _pending_ordinance_pdfs(
+        self,
+    ) -> Optional[List[Dict[str, str]]]:
+        """[{ordinance, url}] of _pending_ordinances, without titles. Kept
+        as long as the outline is, and in the shared cache when there is
+        one: the search behind it can wait several seconds on eCode360
+        and ran on every find_ordinance and recent_ordinances call. The
+        PDFs belong to the published code, so they cannot change without
+        the code's date changing. READ ONLY: shared between calls."""
+        key = (self.plugin_config.base_url, _PENDING_ORDINANCES_KEY)
+        cached = _STATIC_CACHE.get(key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        shared = self._shared_cache_client()
+        code_date = await self._code_last_updated() if shared else None
+        store = False
+        async with self._static_lock(key):
+            cached = _STATIC_CACHE.get(key)
+            if cached and cached[0] > time.monotonic():
+                return cached[1]
+            found = None
+            if shared and code_date:
+                stored = await self._shared_cache_get(
+                    shared,
+                    _PENDING_ORDINANCES_SHARED_PATH,
+                    code_date,
+                    check=self._stored_pending_ordinances,
+                )
+                if stored is not None:
+                    found = stored["ordinances"]
+            if found is None:
+                found = await self._search_pending_ordinances()
+                if found is None:
+                    return None
+                # None waiting is a normal state (each PDF goes once its
+                # ordinance is codified) but also what a bad answer looks
+                # like: keep an empty list out of the shared cache.
+                store = bool(shared and code_date and found)
+            _STATIC_CACHE[key] = (time.monotonic() + STATIC_CACHE_TTL_S, found)
+        if store:
+            await self._shared_cache_put(
+                shared,
+                _PENDING_ORDINANCES_SHARED_PATH,
+                code_date,
+                {"ordinances": found},
+            )
+        return found
+
+    @staticmethod
+    def _stored_pending_ordinances(data: Any) -> bool:
+        """Whether a stored object has the shape _pending_ordinance_pdfs
+        stores. The URLs are still checked by read_attachment when used."""
+        rows = data.get("ordinances") if isinstance(data, dict) else None
+        return isinstance(rows, list) and all(
+            isinstance(row, dict)
+            and isinstance(row.get("ordinance"), str)
+            and isinstance(row.get("url"), str)
+            for row in rows
+        )
+
+    async def _search_pending_ordinances(
+        self,
+    ) -> Optional[List[Dict[str, str]]]:
+        """The list of _pending_ordinance_pdfs, from eCode360's search;
+        None when the search failed."""
         found: List[Dict[str, str]] = []
         try:
             for page in range(PENDING_ORDINANCE_PAGES):
@@ -9047,7 +9212,6 @@ class EcodePlugin(MCPPlugin):
         except (EcodeAPIError, ToolInputError) as e:
             logger.warning("could not list the ordinance PDFs: %s", e)
             return None
-        await self._add_ordinance_titles(found)
         return found
 
     async def _add_ordinance_titles(self, found: List[Dict[str, Any]]) -> None:

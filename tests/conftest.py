@@ -37,11 +37,13 @@ def clear_ecode_static_cache():
 
     ecode_plugin._STATIC_CACHE.clear()
     ecode_plugin._RECENT_CACHE.clear()
+    ecode_plugin._RECENT_INFLIGHT.clear()
     try:
         yield
     finally:
         ecode_plugin._STATIC_CACHE.clear()
         ecode_plugin._RECENT_CACHE.clear()
+        ecode_plugin._RECENT_INFLIGHT.clear()
 
 
 @pytest.fixture(autouse=True)

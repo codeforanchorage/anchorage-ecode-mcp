@@ -833,6 +833,22 @@ try:
 except Exception as e:
     check("get_section: '9.28.019(B)(1)' is subsection B.1", False, repr(e))
 
+# An ordinance number as `within` is pointed at find_ordinance.
+try:
+    r = call_tool("search_code", {"query": "fence", "within": "2026-19"})
+    check(
+        "search_code: an ordinance number as within points at find_ordinance",
+        bool(r["result"].get("isError"))
+        and "find_ordinance('2026-19')" in text_of(r),
+        text_of(r)[:80],
+    )
+except Exception as e:
+    check(
+        "search_code: an ordinance number as within points at find_ordinance",
+        False,
+        repr(e),
+    )
+
 # find= lists the paragraphs of a section that contain a phrase.
 try:
     r = call_tool(

@@ -77,6 +77,15 @@ def s3(monkeypatch):
     return fake
 
 
+PENDING_KEY = "v1/pending-ordinances.json"
+
+
+def _table_gets(s3):
+    """Bucket reads of the table; the list of ordinance PDFs is read too
+    (since 1.25.2) and has tests of its own."""
+    return [g for g in s3.gets if g[1] == KEY]
+
+
 def _table_fetches(plugin):
     return sum(1 for c in plugin.calls if c.endswith(CCT_GUID))
 
@@ -89,7 +98,7 @@ class TestSharedCache:
 
         assert sc["found"] is True
         assert _table_fetches(p) == 1
-        assert s3.gets == [("bkt", KEY)]
+        assert _table_gets(s3) == [("bkt", KEY)]
         assert s3.puts == [("bkt", KEY, "application/json")]
         stored = json.loads(s3.objects[KEY])
         assert stored["code_last_updated"] == CODE_DATE
@@ -118,7 +127,7 @@ class TestSharedCache:
         await _find("2016-53", p)
 
         assert _table_fetches(p) == 1
-        assert len(s3.gets) == 1
+        assert len(_table_gets(s3)) == 1
 
 
 class TestStaleOrUnusableObjects:
@@ -222,12 +231,15 @@ class TestTheBucketIsNeverADependency:
         assert s3.gets == [] and s3.puts == []
 
     @pytest.mark.asyncio
-    async def test_other_tools_do_not_touch_the_bucket(self, s3):
+    async def test_other_tools_do_not_touch_the_table_s_object(self, s3):
         p = _plugin()
         result = await p.execute_tool("recent_ordinances", {})
 
         assert result.success
-        assert s3.gets == [] and s3.puts == []
+        # Only the list of ordinance PDFs; its search fails in this fake,
+        # so nothing is stored.
+        assert set(s3.gets) <= {("bkt", PENDING_KEY)}
+        assert s3.puts == []
 
 
 class TestClient:

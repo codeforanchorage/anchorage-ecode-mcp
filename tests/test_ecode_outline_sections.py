@@ -115,14 +115,15 @@ class TestFromTheOutline:
     @pytest.mark.asyncio
     async def test_subsection_reads_its_section(self):
         """'9.28.020B.2' is not in the outline or in search; the section
-        it belongs to is, and comes from the outline."""
+        it belongs to is, and comes from the outline -- with no search
+        first (since 1.25.2: that search could only say no, and often
+        stalled for 5 s doing it)."""
         p = _plugin()
         result = await p.execute_tool("get_section", {"guid": "9.28.020B.2"})
 
         assert result.success, result.error_message
         assert _contents(p) == ["s928020"]
-        # One search: for the subsection form, which nothing lists.
-        assert len(_searches(p)) == 1
+        assert _searches(p) == []
 
     @pytest.mark.asyncio
     async def test_a_two_part_number_is_still_ambiguous(self):

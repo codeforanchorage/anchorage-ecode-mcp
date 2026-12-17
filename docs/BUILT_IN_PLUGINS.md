@@ -76,7 +76,9 @@ from the table of contents. It also accepts the parts of the code that are
 cited by name, not number: `Charter`, one article of it (`Charter Article IV`,
 `Article 13 of the Charter`), `Part I` to `Part III`, and `Regulations`. A bare
 `Article IV` is refused, since it does not say it is the Charter's. A title's
-number alone is taken as that title (`9`, `R21`).
+number alone is taken as that title (`9`, `R21`). An ordinance number
+(`2026-19`, `AO 2026-19(S)`) is refused with a pointer to `find_ordinance`
+and to a quoted search for the number, which find the sections it changed.
 `get_section`, `get_sections` and `browse_structure` take the same names
 (`get_section` cannot return text for a whole Part; it says to browse it
 instead). eCode360 has no scoped search, so the server does
@@ -155,7 +157,11 @@ or put in parentheses (`B.15`, `B15`, `(B)(15)`), and case is forgiven where
 it leaves one candidate.
 A subsection the section does not have returns the whole section with a
 `subsection_read_as_whole_section` caveat, as before. `get_sections` reads
-subsections the same way.
+subsections the same way, and fetches a section once however many of its
+subsections a batch asks for. A reference whose tail starts with a letter is
+placed from the table of contents without asking search first: subsections
+have no number of their own, so that search could only come back empty, and
+eCode360's search sometimes waits several seconds before answering.
 
 **Finding words in a section.** With `find`, the result lists the paragraphs
 of the section that contain the phrase, in place of its text:
@@ -315,7 +321,11 @@ sections whose history note cites the ordinance. It is the bare number, not
   nothing says which chapters they amend until they are read. Each has a `url`
   for `read_attachment`, and the result carries an
   `ordinances_not_yet_codified` caveat. If the search fails the list is empty
-  and the rest of the result is unaffected.
+  and the rest of the result is unaffected. The list is kept for an hour per
+  container and in the shared cache bucket under the code's last-updated
+  date (the PDFs come and go only when the code is republished), so the
+  search does not run on every call; a failed search and an empty list are
+  not shared.
 - Each of those ordinances also has a `subject`, the ordinance's own title
   read from the first page of its PDF ("AN ORDINANCE ... AMENDING ANCHORAGE
   MUNICIPAL CODE CHAPTER ..."), and `amends`, the chapter and section numbers
