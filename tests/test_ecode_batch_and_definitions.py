@@ -438,7 +438,11 @@ class TestFindDefinition:
         )
 
         queries = [params["query"] for _path, params in p.calls]
-        assert queries == ['title:"minor offense OR x"']
+        # the term as given, then (nothing being titled so) without its
+        # first word; each is one quoted phrase
+        assert queries == [
+            'title:"minor offense OR x"', 'title:"offense OR x"'
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad", [None, "", "   ", '""', 7, "w" * 101])

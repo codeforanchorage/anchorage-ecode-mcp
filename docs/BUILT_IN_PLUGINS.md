@@ -136,6 +136,10 @@ under `get_section`) lists those sections as `parts`, with a
 `section_text_in_parts` caveat in place of the usual note that the node is a
 leaf.
 
+A chapter with more than one section carries a `chapter_read_whole` caveat:
+`get_section` with the chapter's guid returns every section in one call (a
+long chapter in parts), which saves listing them in `get_sections`.
+
 ### `get_section(guid, offset=0, find=None)`
 
 The full text of a section with its nested subsections, the public
@@ -272,10 +276,20 @@ matches are examined (three upstream pages, the second and third asked for
 together and only when the first says there are more); a term with more says
 so in a `more_definitions_available` caveat.
 
+`exact_match` is true when the heading is the term, or names it as one of
+several (`"Lot" or "parcel."` is exact for both). When no definition is
+titled as the term and it has three or more words, the lookup is repeated
+without its first word, and without its first two; the longest shorter term
+that is defined is returned, named in `shorter_term`, with a
+`shorter_term_defined` caveat and `exact_match` false throughout, because
+those definitions are of the shorter term. A shorter term never opens with a
+joining word ("certificate of occupancy" is not looked up as "of occupancy").
+
 `within` keeps the definitions inside a title, chapter or section, written as
 for `search_code` (`Title 3`, `Chapter 9.28`, `Charter`), and is resolved the
 same way: the scan reads up to 200 title matches and keeps those placed under
-the node. Use it when the question concerns one area of law: a common term
+the node. A scan asks for its first three pages together and, when the query
+has more, the rest of its ten together. Use it when the question concerns one area of law: a common term
 such as "director" is defined in dozens of places, and the definition that
 applies is the one in that area.
 

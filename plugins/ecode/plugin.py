@@ -235,6 +235,12 @@ MAX_DEFINITIONS = 8
 # asked for together. A common term ("director") has dozens, and the one for
 # the area of law in question was often past the first page.
 DEFINITION_SCAN_PAGES = 3
+# When no definition is titled as the term asked for, the lookup is tried
+# again without its first word, and without its first two.
+SHORTER_TERM_TRIES = 2
+SHORTER_TERM_SKIP_FIRST = frozenset(
+    "a an and by for in of on or the to with".split()
+)
 # Definitions past MAX_DEFINITIONS are listed by section, without text, up
 # to this many.
 MAX_DEFINITIONS_LISTED = 40
@@ -406,6 +412,8 @@ ATTACHMENT_TEXT_MAX_BYTES = 20_000_000
 # "code_date"}.
 _ATTACHMENT_TEXT_CACHE: Dict[str, Dict[str, Any]] = {}
 _QUOTE_CHARS_RE = re.compile('["“”]')
+# One quoted name in a definition's heading: '"Lot" or "parcel."'.
+_QUOTED_NAME_RE = re.compile('["“]([^"“”]+)["”]')
 
 # ── Structured output ───────────────────────────────────────────────────
 #
@@ -472,6 +480,8 @@ CAVEAT_SECTION_UNAVAILABLE = "section_unavailable"
 CAVEAT_DUPLICATE_REQUESTS = "duplicate_requests_merged"
 CAVEAT_NO_DEFINITION_FOUND = "no_definition_found"
 CAVEAT_MULTIPLE_DEFINITIONS = "multiple_definitions"
+CAVEAT_SHORTER_TERM_DEFINED = "shorter_term_defined"
+CAVEAT_CHAPTER_READ_WHOLE = "chapter_read_whole"
 CAVEAT_MORE_DEFINITIONS = "more_definitions_available"
 CAVEAT_DEFINITION_TEXT_FROM_SNIPPET = "definition_text_from_snippet"
 CAVEAT_NODE_TOO_LARGE = "node_too_large"
@@ -717,6 +727,12 @@ BARE_TITLE_NUMBER_RE = re.compile(r"^[Rr]?\d{1,3}$")
 # wave. eCode360's search sometimes pauses ~5 s, and requests sent together
 # pause together, so two waves of five paid the pause twice.
 SCOPE_SCAN_CONCURRENCY = SCOPE_SCAN_PAGES - 1
+# The first pages of a scan are asked for together, before the first one
+# has said how many there are: the wait for a second wave is often longer
+# than the pause on the first, and most scoped queries fit on these pages.
+# A page past the query's end comes back empty and costs the publisher
+# next to nothing.
+SCOPE_SCAN_EAGER_PAGES = 3
 SEARCH_PAGE_SIZE = 20
 # Named state acts whose citation is known, so the hint can be concrete.
 STATE_LAW_CITATIONS = {
@@ -1280,6 +1296,14 @@ DEFINITION_OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
         "term": {"type": "string"},
+        "shorter_term": {
+            "type": ["string", "null"],
+            "description": (
+                "Set when no definition is titled as `term` and the "
+                "definitions returned are those of this shorter term "
+                "(`term` without its first word or two); null otherwise."
+            ),
+        },
         "total_count": {
             "type": ["integer", "null"],
             "description": (
@@ -1302,7 +1326,8 @@ DEFINITION_OUTPUT_SCHEMA = {
                         "type": "boolean",
                         "description": (
                             "The defined term equals the requested term "
-                            "(ignoring case, quotes and a trailing period). "
+                            "(ignoring case, quotes and a trailing period), "
+                            "or is one of several terms the heading names. "
                             "false means a related term matched, e.g. "
                             "'Motor vehicles' for 'vehicle'."
                         ),
@@ -2186,7 +2211,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.23.2"
+    plugin_version = "1.23.3"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -2989,24 +3014,43 @@ class EcodePlugin(MCPPlugin):
             if tool_name == "find_definition":
                 term = self._term_arg(arguments)
                 within = self._within_arg(arguments)
-                query = f'title:"{term}"'
                 scope = None
+                scan = None
                 if within:
-                    scope, (raw, total, max_pages) = await asyncio.gather(
+                    scope, scan = await asyncio.gather(
                         self._resolve_scope(within),
-                        self._scan_hits(query, 0),
+                        self._scan_hits(f'title:"{term}"', 0),
                     )
-                    data = {
-                        "results": [
-                            h for h in raw if self._hit_in_scope(h, scope)
-                        ],
-                        "totalResultCount": total,
-                        "maxPages": max_pages,
-                    }
-                    examined = len(raw)
-                else:
-                    data, examined = await self._definition_search(query)
-                hits = self._definition_hits(data, term)
+
+                    async def scanned(result: tuple = scan) -> tuple:
+                        return result
+
+                    scan = scanned()
+                data, examined, hits = await self._definition_lookup(
+                    term, scope, scan
+                )
+                shorter = None
+                if not hits:
+                    # Asked for together, so they share any search pause;
+                    # the longest shorter term that is defined wins.
+                    tries = self._shorter_terms(term)
+                    for candidate, found in zip(
+                        tries,
+                        await asyncio.gather(
+                            *(
+                                self._definition_lookup(t, scope)
+                                for t in tries
+                            ),
+                            return_exceptions=True,
+                        ),
+                    ):
+                        if isinstance(found, BaseException) or not found[2]:
+                            continue
+                        data, examined, hits = found
+                        shorter = candidate
+                        # None of them is titled as the term asked for.
+                        hits = [{**h, "exact_match": False} for h in hits]
+                        break
                 reordered: Set[str] = set()
                 bodies = await self._fetch_definition_bodies(
                     hits[:MAX_DEFINITIONS], reordered
@@ -3020,6 +3064,7 @@ class EcodePlugin(MCPPlugin):
                         reordered,
                         examined=examined,
                         scope=scope,
+                        shorter=shorter,
                     )
                 )
 
@@ -3862,6 +3907,60 @@ class EcodePlugin(MCPPlugin):
             )
         return within
 
+    def _defined_terms(self, heading: Optional[str]) -> Set[str]:
+        """The term or terms a definition's heading defines, normalised.
+        A heading can name several ('"Lot" or "parcel."'): each quoted
+        name counts when nothing but 'or', 'and' and commas joins them."""
+        whole = self._norm_term(heading)
+        names = _QUOTED_NAME_RE.findall(heading or "")
+        if len(names) > 1:
+            between = _QUOTED_NAME_RE.sub(" ", heading or "")
+            joiners = re.sub(r"[\s,.;]+", " ", between).split()
+            if all(word.lower() in ("or", "and") for word in joiners):
+                return {
+                    whole,
+                    *(
+                        self._norm_term(name).rstrip(" ,;.")
+                        for name in names
+                    ),
+                }
+        return {whole}
+
+    @staticmethod
+    def _shorter_terms(term: str) -> List[str]:
+        """`term` without its first word, then without its first two, while
+        at least two words remain: 'commercial motor vehicle' -> ['motor
+        vehicle']. A code often defines the shorter name only."""
+        words = term.split()
+        return [
+            " ".join(words[drop:])
+            for drop in range(1, SHORTER_TERM_TRIES + 1)
+            if len(words) - drop >= 2
+            # "certificate of occupancy" is not shortened to "of occupancy"
+            and words[drop].lower() not in SHORTER_TERM_SKIP_FIRST
+        ]
+
+    async def _definition_lookup(
+        self, term: str, scope: Optional[Dict[str, Any]], scan: Any = None
+    ) -> tuple:
+        """(search data, hits examined, definition hits) for one term,
+        code-wide or inside `scope`. `scan` is a scoped scan already under
+        way for this term."""
+        query = f'title:"{term}"'
+        if scope is not None:
+            raw, total, max_pages = await (
+                scan if scan is not None else self._scan_hits(query, 0)
+            )
+            data = {
+                "results": [h for h in raw if self._hit_in_scope(h, scope)],
+                "totalResultCount": total,
+                "maxPages": max_pages,
+            }
+            examined = len(raw)
+        else:
+            data, examined = await self._definition_search(query)
+        return data, examined, self._definition_hits(data, term)
+
     async def _definition_search(self, query: str) -> tuple:
         """(the first DEFINITION_SCAN_PAGES pages of `query` as one search
         response, the number of hits in it). Most terms fit on the first
@@ -3911,7 +4010,7 @@ class EcodePlugin(MCPPlugin):
                 {
                     "guid": guid,
                     "term": defined,
-                    "exact_match": self._norm_term(defined) == want,
+                    "exact_match": want in self._defined_terms(defined),
                     "defined_in": section or None,
                     "snippet": self._strip_html(hit.get("text") or "") or None,
                 }
@@ -4621,10 +4720,33 @@ class EcodePlugin(MCPPlugin):
         scan window: SCOPE_SCAN_PAGES upstream pages starting at window
         `page`. A failed page fails the scan rather than hiding hits."""
         first_page = page * SCOPE_SCAN_PAGES
-        first = await self._search(query, first_page)
+        eager_stop = first_page + min(SCOPE_SCAN_EAGER_PAGES, SCOPE_SCAN_PAGES)
+        eager = await asyncio.gather(
+            *(
+                self._search(query, p)
+                for p in range(first_page, eager_stop)
+            ),
+            return_exceptions=True,
+        )
+        first = eager[0]
+        if isinstance(first, BaseException):
+            raise first
         max_pages = self._as_int(first.get("maxPages", 1), default=1)
         raw_total = first.get("totalResultCount")
         query_total = None if raw_total is None else self._as_int(raw_total)
+        stop = min(max_pages, first_page + SCOPE_SCAN_PAGES)
+
+        pages: List[Dict[str, Any]] = [first]
+        for upstream_page, data in zip(
+            range(first_page + 1, eager_stop), eager[1:]
+        ):
+            if upstream_page >= stop:
+                # Asked for before the count was known and not part of
+                # the query: neither its hits nor its failure matter.
+                continue
+            if isinstance(data, BaseException):
+                raise data
+            pages.append(data)
 
         gate = asyncio.Semaphore(SCOPE_SCAN_CONCURRENCY)
 
@@ -4632,12 +4754,11 @@ class EcodePlugin(MCPPlugin):
             async with gate:
                 return await self._search(query, upstream_page)
 
-        stop = min(max_pages, first_page + SCOPE_SCAN_PAGES)
-        rest = await asyncio.gather(
-            *(one(p) for p in range(first_page + 1, stop))
+        pages.extend(
+            await asyncio.gather(*(one(p) for p in range(eager_stop, stop)))
         )
         hits: List[Dict[str, Any]] = []
-        for data in [first, *rest]:
+        for data in pages:
             hits.extend(data.get("results") or [])
         return hits, query_total, max_pages
 
@@ -6502,6 +6623,21 @@ class EcodePlugin(MCPPlugin):
                     "get_sections.",
                 )
             )
+        elif (
+            str(data.get("label") or "").strip().lower() == "chapter"
+            and len(children) > 1
+            and guid != "ROOT"
+        ):
+            entries.append(
+                (
+                    CAVEAT_CHAPTER_READ_WHOLE,
+                    f"To read all {len(children)} of these in one call, "
+                    f"pass this chapter's guid to get_section "
+                    f"(get_section('{guid}')) instead of listing them in "
+                    "get_sections; a long chapter comes back in parts. To "
+                    "find words in it, add find.",
+                )
+            )
         elif not children:
             entries.append(
                 (
@@ -8234,6 +8370,7 @@ class EcodePlugin(MCPPlugin):
         reordered: Optional[Set[str]] = None,
         examined: Optional[int] = None,
         scope: Optional[Dict[str, Any]] = None,
+        shorter: Optional[str] = None,
     ) -> tuple:
         raw_total = data.get("totalResultCount")
         total_count = (
@@ -8241,6 +8378,7 @@ class EcodePlugin(MCPPlugin):
         )
         max_pages = self._as_int(data.get("maxPages", 1), default=1)
         shown = hits[: len(bodies)]
+        searched = shorter or term
 
         entries: List[tuple] = []
         definitions: List[Dict[str, Any]] = []
@@ -8325,15 +8463,38 @@ class EcodePlugin(MCPPlugin):
                 )
             entries.append((CAVEAT_NO_DEFINITION_FOUND, message))
         else:
-            summary = (
-                f"{len(hits)} definition(s) for {term!r}{where_note}"
-                f" ({sum(1 for h in hits if h['exact_match'])} exact "
-                f"match(es))"
-                + (
-                    f"; the first {len(definitions)} in full."
-                    if len(hits) > len(definitions)
-                    else "."
+            if shorter:
+                summary = (
+                    f"No definition is titled {term!r}{where_note}; "
+                    f"{len(hits)} definition(s) of the shorter term "
+                    f"{shorter!r} were found"
                 )
+                entries.append(
+                    (
+                        CAVEAT_SHORTER_TERM_DEFINED,
+                        f"No separately published definition is titled "
+                        f"{term!r}{where_note}, so the lookup was repeated "
+                        f"for {shorter!r}, the same term without its first "
+                        "word(s). These are definitions of that shorter "
+                        f"term, not of {term!r}: say so when you rely on "
+                        "one, and check in the section that uses "
+                        f"{term!r} that this is the meaning intended."
+                        + (
+                            f" {term!r} may also be defined inline: "
+                            f'search_code with "{term}" AND means.'
+                        ),
+                    )
+                )
+            else:
+                summary = (
+                    f"{len(hits)} definition(s) for {term!r}{where_note}"
+                    f" ({sum(1 for h in hits if h['exact_match'])} exact "
+                    f"match(es))"
+                )
+            summary += (
+                f"; the first {len(definitions)} in full."
+                if len(hits) > len(definitions)
+                else "."
             )
             if len(definitions) > 1:
                 entries.append(
@@ -8368,7 +8529,7 @@ class EcodePlugin(MCPPlugin):
                 parts.append(
                     f"Only the first {examined} of {of_total} title "
                     "matches were examined, so more may exist; to see "
-                    f'the rest, use search_code with title:"{term}" and '
+                    f'the rest, use search_code with title:"{searched}" and '
                     "page through."
                 )
             if not display:
@@ -8414,6 +8575,7 @@ class EcodePlugin(MCPPlugin):
         text_out = "\n".join([summary, ""] + lines + caveat_lines).strip()
         return text_out, {
             "term": term,
+            "shorter_term": shorter,
             "total_count": total_count,
             "definitions": definitions,
             "more_definitions": more,

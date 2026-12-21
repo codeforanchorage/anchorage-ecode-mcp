@@ -23,6 +23,7 @@ from plugins.ecode.plugin import (
     DEFINITION_SCAN_PAGES,
     MAX_DEFINITIONS,
     PENDING_ORDINANCE_QUERY,
+    SCOPE_SCAN_EAGER_PAGES,
     SCOPE_SCAN_PAGES,
 )
 from tests.test_ecode_find_ordinance import _find, _plugin_with_pdfs
@@ -70,10 +71,14 @@ class TestScanWaves:
         )
 
         assert result.success, result.error_message
-        # page 0 first (it gives the total), then the other nine together
-        assert state["started"][0][1] == 0
-        assert len(state["started"]) == SCOPE_SCAN_PAGES
-        assert state["max"] == SCOPE_SCAN_PAGES - 1
+        # the first pages together (page 0 gives the total), then the
+        # rest of the window together: two waves, never one page at a time
+        started = [page for _query, page in state["started"]]
+        assert sorted(started[:SCOPE_SCAN_EAGER_PAGES]) == list(
+            range(SCOPE_SCAN_EAGER_PAGES)
+        )
+        assert sorted(started) == list(range(SCOPE_SCAN_PAGES))
+        assert state["max"] == SCOPE_SCAN_PAGES - SCOPE_SCAN_EAGER_PAGES
 
 
 class TestFindOrdinanceSearchesTogether:

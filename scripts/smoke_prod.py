@@ -760,6 +760,43 @@ except Exception as e:
     check("find_definition: within='Title 3' gives the Title 3 definitions",
           False, repr(e))
 
+# Nothing is titled with the longer name: the shorter one is looked up,
+# and the answer says which term its definitions are of.
+try:
+    r = call_tool("find_definition", {"term": "licensed motor vehicle"})
+    sc = structured_of(r) or {}
+    ok, why = conforms("ecode__find_definition", sc)
+    defs = sc.get("definitions") or []
+    codes = [c.get("code") for c in sc.get("caveats") or []]
+    check(
+        "find_definition: a longer name falls back to the shorter term",
+        ok
+        and sc.get("shorter_term") == "motor vehicle"
+        and bool(defs)
+        and not any(d.get("exact_match") for d in defs)
+        and "shorter_term_defined" in codes,
+        why or f"shorter_term={sc.get('shorter_term')!r} codes={codes}",
+    )
+except Exception as e:
+    check("find_definition: a longer name falls back to the shorter term",
+          False, repr(e))
+
+# A chapter's listing says the chapter reads in one call.
+try:
+    r = call_tool("browse_structure", {"guid": "Chapter 9.28"})
+    sc = structured_of(r) or {}
+    codes = [c.get("code") for c in sc.get("caveats") or []]
+    check(
+        "browse_structure: a chapter says it can be read in one call",
+        not r["result"].get("isError")
+        and "chapter_read_whole" in codes
+        and "get_section(" in text_of(r),
+        f"codes={codes}",
+    )
+except Exception as e:
+    check("browse_structure: a chapter says it can be read in one call",
+          False, repr(e))
+
 # A building-code section number keeps the full stop before its last part.
 try:
     r = call_tool("find_references", {"section": "23.10.104.15"})
