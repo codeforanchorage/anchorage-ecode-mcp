@@ -45,7 +45,7 @@ should read this before changing anything in `plugins/ecode/`,
 
 ### Network and request shape
 
-- **WAF per-IP rate limit** at 2000 req / 5 min, blocking mode. This
+- **WAF per-IP rate limit** at 300 req / 5 min, blocking mode. This
   deployment uses the **shared fleet ACL** (`use_shared_waf = true` in
   `prod.tfvars`), which keeps this MCP's limit as its own counter
   aggregated on `(IP, Host)`. The effective limit lives in mcp-stats'
@@ -133,9 +133,15 @@ refusals.
 - **`query`** is capped at 2,000 characters and **`within`** at 200
   (`MAX_QUERY_CHARS`, `MAX_WITHIN_CHARS`); `find_definition`'s `term` at
   100. Longer values are refused before any upstream call.
-- **Request bodies over 64 KB are refused** before parsing
+- **Request bodies over 8 KB are refused at the edge** by the shared WAF's
+  managed size rule, and bodies over 64 KB before parsing
   (`server_max_body_bytes` in `config.yaml`, enforced by the core's HTTP
-  handler).
+  handler), which is what applies behind a different WAF.
+- **Upstream requests are bounded per call** (`plugins/ecode/plugin.py`): a
+  tool call may send eCode360 at most `MAX_UPSTREAM_REQUESTS_PER_CALL`
+  requests, and stops retrying after `MAX_UPSTREAM_FAILURES_PER_CALL`
+  failures. Responses and extracted PDF pages are cached per container, so
+  repeating a request costs little.
 - **`arguments`** must be a JSON object; a non-object is rejected at the
   JSON-RPC layer with -32602 and never reaches the plugin
   (`core/mcp_server.py::_handle_tools_call`).
@@ -146,8 +152,9 @@ refusals.
 ### Alerting
 
 - The CloudWatch alarms in `terraform/aws/cloudwatch_alarms.tf` (Lambda
-  errors, Lambda throttles, duration near timeout, API Gateway 5XX)
-  notify the SNS topic `anchorage-ecode-mcp-prod-alarms`
+  errors, Lambda throttles, duration near timeout, API Gateway 5XX, refused
+  API credentials, runs of tool errors, request volume, upstream request
+  volume) notify the SNS topic `anchorage-ecode-mcp-prod-alarms`
   (`alarm_sns_topic_arn` in `prod.tfvars`), which has an email
   subscription. The topic was created by hand, like the other forks'.
   Until 2026-11-18 the variable was unset and the alarms notified nobody.
@@ -254,8 +261,8 @@ Enforced by code today; do not relax without explicit discussion.
 | 3 | Origin allowlist includes `localhost:6274` / `127.0.0.1:6274` (MCP Inspector) in prod | accepted; revisit when non-public tools land |
 | 4 | Response bodies are written to CloudWatch with name-key redaction only — no value-pattern scrub | low risk here: the payload is published law, and the credentials are outbound-only |
 | 5 | Access-log `sourceIp` is raw; not hashed | open |
-| 6 | No request-body size cap at API Gateway itself | mitigated 2026-11-18: the shared WAF blocks oversized bodies with 403 (a 70 KB POST was refused at the edge, verified live), and behind it the handler refuses bodies over 64 KB (`server_max_body_bytes`) |
-| 7 | One client under the WAF per-IP limit (2000 / 5 min) can hold most of the 30 concurrency slots with slow calls, and each call can fan out to ~10 eCode360 requests | open; repeated requests are absorbed by a five-minute response cache (2026-11-18), distinct ones are not — the limit is high because Claude.ai users share Anthropic's egress IPs |
+| 6 | No request-body size cap at API Gateway itself | mitigated: the shared WAF blocks bodies over 8 KB with 403, and behind it the handler refuses bodies over 64 KB (`server_max_body_bytes`) |
+| 7 | Capacity is shared by all callers, so a distributed flood can degrade the service for everyone | accepted given public-data scope; bounded by the per-IP limit, reserved concurrency, the per-call upstream limit and caching, and surfaced by the volume alarms |
 
 ## Verifying a change
 

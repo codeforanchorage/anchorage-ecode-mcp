@@ -134,6 +134,36 @@ _call_deadline: contextvars.ContextVar[Optional[float]] = (
     contextvars.ContextVar("ecode_call_deadline", default=None)
 )
 
+# ── What one tool call may ask of eCode360 ──────────────────────────────
+#
+# The API is licensed, and a scoped search or a batch turns one incoming
+# request into many outgoing ones, so the number is bounded per call.
+# The dearest ordinary calls (a ten-page scoped search with its follow-ups,
+# ten sections found by number) stay under the limit; what can reach it is
+# a definition lookup inside a scope whose shorter terms are scanned too.
+MAX_UPSTREAM_REQUESTS_PER_CALL = 30
+# Once this many requests of one call have failed in a way that is retried,
+# no request of that call is retried again: eCode360 is in trouble, and
+# three attempts at each of ten requests only add to it.
+MAX_UPSTREAM_FAILURES_PER_CALL = 3
+
+
+class _CallUsage:
+    """Upstream requests sent, and retryable failures met, by one call."""
+
+    __slots__ = ("sent", "failed")
+
+    def __init__(self) -> None:
+        self.sent = 0
+        self.failed = 0
+
+
+# Set beside _call_deadline. Tasks started by a call copy the context and so
+# share this one object. None outside a tool call: no limit.
+_call_usage: contextvars.ContextVar[Optional[_CallUsage]] = (
+    contextvars.ContextVar("ecode_call_usage", default=None)
+)
+
 # The TOC (~900 KB, ~0.9s per fetch, measured 2026-11-12) and the customer
 # record change only when the code is republished, so they are cached per
 # Lambda container. An hour bounds how stale a republish can look.
@@ -192,12 +222,21 @@ RECENT_CACHE_TTL_S = 300.0
 # Bounds, in characters of JSON. A whole title can be megabytes ("Title 21"
 # is 3.5 MB), so one large node is not kept, and the oldest entries go
 # first once the total is reached. 20M characters is a few tens of MB of
-# parsed objects against a 1024 MB function.
+# parsed objects against a 1024 MB function. See _LARGE_CACHE for the rest.
 RECENT_CACHE_ENTRY_CHARS = 1_000_000
 RECENT_CACHE_TOTAL_CHARS = 20_000_000
 # (base_url, path, params) -> (expires_at monotonic, json, chars), oldest
 # first. Entries are shared between calls: READ ONLY, never mutate one.
 _RECENT_CACHE: Dict[
+    Tuple[str, str, Tuple[Tuple[str, Any], ...]], Tuple[float, Any, int]
+] = {}
+# A response too large for _RECENT_CACHE (a whole title or a long chapter)
+# goes here instead, with the same key, value and TTL. Reading a title takes
+# many `offset` calls and each used to download all of it again. A separate
+# pool, so that one title cannot push out every search and section.
+LARGE_CACHE_ENTRY_CHARS = 6_000_000
+LARGE_CACHE_TOTAL_CHARS = 12_000_000
+_LARGE_CACHE: Dict[
     Tuple[str, str, Tuple[Tuple[str, Any], ...]], Tuple[float, Any, int]
 ] = {}
 # Requests for _RECENT_CACHE that are on their way, by the same key: a
@@ -378,6 +417,15 @@ ATTACHMENT_TIME_RESERVE_S = 3.0
 # without downloading it again. Tiny on purpose: this is not a store.
 _ATTACHMENT_CACHE: Dict[str, bytes] = {}
 ATTACHMENT_CACHE_ENTRIES = 2
+# (url, first page, layout) -> (expires_at monotonic, what _extract_pdf
+# returned). Extraction is CPU-bound and takes seconds for a wide table, and
+# the same pages are read again within a conversation. An entry holds at
+# most ATTACHMENT_TEXT_CHARS of text. Dropped when the PDF is fetched anew.
+_ATTACHMENT_PAGES_CACHE: Dict[
+    Tuple[str, int, bool], Tuple[float, Dict[str, Any]]
+] = {}
+ATTACHMENT_PAGES_CACHE_ENTRIES = 50
+ATTACHMENT_PAGES_CACHE_TTL_S = 3600.0
 
 # ── read_attachment(find=...) ───────────────────────────────────────────
 #
@@ -2211,7 +2259,7 @@ class EcodePlugin(MCPPlugin):
 
     plugin_name = "ecode"
     plugin_type = PluginType.CUSTOM_API
-    plugin_version = "1.23.3"
+    plugin_version = "1.24.0"
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
@@ -2848,9 +2896,11 @@ class EcodePlugin(MCPPlugin):
                 f"(got {type(arguments).__name__})."
             )
         token = _call_deadline.set(time.monotonic() + TOOL_CALL_BUDGET_S)
+        usage_token = _call_usage.set(_CallUsage())
         try:
             return await self._execute_tool(tool_name, arguments)
         finally:
+            _call_usage.reset(usage_token)
             _call_deadline.reset(token)
 
     @staticmethod
@@ -3171,10 +3221,7 @@ class EcodePlugin(MCPPlugin):
                     return self._ok(
                         *self._format_find(url, find, page, entry)
                     )
-                pdf = await self._download_attachment(url)
-                extracted = await asyncio.to_thread(
-                    self._extract_pdf, pdf, page, layout, _call_deadline.get()
-                )
+                extracted = await self._attachment_pages(url, page, layout)
                 return self._ok(
                     *self._format_attachment(url, layout, extracted)
                 )
@@ -5035,6 +5082,7 @@ class EcodePlugin(MCPPlugin):
         attempt = 0
         while True:
             attempt += 1
+            self._count_upstream_request()
             timeout = self._request_timeout()
             kwargs: Dict[str, Any] = {"params": params}
             if timeout is not None:
@@ -5198,7 +5246,29 @@ class EcodePlugin(MCPPlugin):
         return data if isinstance(data, dict) else None
 
     @staticmethod
+    def _count_upstream_request() -> None:
+        """Count one request against the call's limit, or refuse it."""
+        usage = _call_usage.get()
+        if usage is None:
+            return
+        if usage.sent >= MAX_UPSTREAM_REQUESTS_PER_CALL:
+            raise EcodeAPIError(
+                "This call needs more requests to eCode360 than one call "
+                f"may make ({MAX_UPSTREAM_REQUESTS_PER_CALL}). Ask for less "
+                "at once: a narrower query, a smaller `within`, or fewer "
+                "sections per call.",
+                429,
+            )
+        usage.sent += 1
+
+    @staticmethod
     def _may_retry(attempt: int, started: float) -> bool:
+        """Whether a request that just failed may be sent again."""
+        usage = _call_usage.get()
+        if usage is not None:
+            usage.failed += 1
+            if usage.failed >= MAX_UPSTREAM_FAILURES_PER_CALL:
+                return False
         return (
             attempt < MAX_ATTEMPTS
             and time.monotonic() - started < RETRY_ONLY_WITHIN_S
@@ -5425,9 +5495,10 @@ class EcodePlugin(MCPPlugin):
             path,
             tuple(sorted((params or {}).items())),
         )
-        hit = _RECENT_CACHE.get(key)
-        if hit and hit[0] > time.monotonic():
-            return hit[1]
+        for cache in (_RECENT_CACHE, _LARGE_CACHE):
+            hit = cache.get(key)
+            if hit and hit[0] > time.monotonic():
+                return hit[1]
         loop = asyncio.get_running_loop()
         task = _RECENT_INFLIGHT.get(key)
         if task is None or task.done() or task.get_loop() is not loop:
@@ -5453,17 +5524,21 @@ class EcodePlugin(MCPPlugin):
         data = await self._get_json(path, params)
         now = time.monotonic()
         chars = len(json.dumps(data, ensure_ascii=False))
-        if chars > RECENT_CACHE_ENTRY_CHARS:
+        if chars <= RECENT_CACHE_ENTRY_CHARS:
+            cache, limit = _RECENT_CACHE, RECENT_CACHE_TOTAL_CHARS
+        elif chars <= LARGE_CACHE_ENTRY_CHARS:
+            cache, limit = _LARGE_CACHE, LARGE_CACHE_TOTAL_CHARS
+        else:
             return data
         # Drop what has expired, then the oldest until this entry fits.
         # Re-inserting moves a refreshed key to the end (newest).
-        _RECENT_CACHE.pop(key, None)
-        for old in [k for k, v in _RECENT_CACHE.items() if v[0] <= now]:
-            del _RECENT_CACHE[old]
-        total = sum(v[2] for v in _RECENT_CACHE.values())
-        while _RECENT_CACHE and total + chars > RECENT_CACHE_TOTAL_CHARS:
-            total -= _RECENT_CACHE.pop(next(iter(_RECENT_CACHE)))[2]
-        _RECENT_CACHE[key] = (now + RECENT_CACHE_TTL_S, data, chars)
+        cache.pop(key, None)
+        for old in [k for k, v in cache.items() if v[0] <= now]:
+            del cache[old]
+        total = sum(v[2] for v in cache.values())
+        while cache and total + chars > limit:
+            total -= cache.pop(next(iter(cache)))[2]
+        cache[key] = (now + RECENT_CACHE_TTL_S, data, chars)
         return data
 
     async def _code_last_updated(self) -> Optional[str]:
@@ -7529,6 +7604,17 @@ class EcodePlugin(MCPPlugin):
                             "is in the code, or take a current link from "
                             "recent_ordinances or search_code."
                         )
+                    if 300 <= status < 400:
+                        # An attachment's id changes when its page is
+                        # republished, and the old address then redirects
+                        # to a sign-in page. Never followed.
+                        raise ToolInputError(
+                            f"The attachment is not at {url} any more: "
+                            f"eCode360 redirects that address (HTTP "
+                            f"{status}), as it does for a link from before "
+                            "the page was republished. Take the current url "
+                            "from get_section or search_code and try again."
+                        )
                     if status != 200:
                         raise EcodeAPIError(
                             f"eCode360 answered HTTP {status} for the "
@@ -7579,7 +7665,37 @@ class EcodePlugin(MCPPlugin):
             _ATTACHMENT_CACHE.pop(next(iter(_ATTACHMENT_CACHE)))
         _ATTACHMENT_CACHE.pop(url, None)
         _ATTACHMENT_CACHE[url] = data
+        if fresh:
+            # Pages read from the copy just replaced.
+            for key in [k for k in _ATTACHMENT_PAGES_CACHE if k[0] == url]:
+                del _ATTACHMENT_PAGES_CACHE[key]
         return data
+
+    async def _attachment_pages(
+        self, url: str, page: int, layout: bool
+    ) -> Dict[str, Any]:
+        """_extract_pdf for the PDF at `url`, kept for a while. The caller
+        gets its own copy."""
+        key = (url, page, layout)
+        now = time.monotonic()
+        hit = _ATTACHMENT_PAGES_CACHE.get(key)
+        if hit and hit[0] > now:
+            extracted = hit[1]
+        else:
+            pdf = await self._download_attachment(url)
+            extracted = await asyncio.to_thread(
+                self._extract_pdf, pdf, page, layout, _call_deadline.get()
+            )
+            _ATTACHMENT_PAGES_CACHE.pop(key, None)
+            while (
+                len(_ATTACHMENT_PAGES_CACHE) >= ATTACHMENT_PAGES_CACHE_ENTRIES
+            ):
+                _ATTACHMENT_PAGES_CACHE.pop(next(iter(_ATTACHMENT_PAGES_CACHE)))
+            _ATTACHMENT_PAGES_CACHE[key] = (
+                now + ATTACHMENT_PAGES_CACHE_TTL_S,
+                extracted,
+            )
+        return {**extracted, "pages": [dict(p) for p in extracted["pages"]]}
 
     @staticmethod
     def _extract_page_texts(

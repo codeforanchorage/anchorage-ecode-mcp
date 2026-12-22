@@ -198,14 +198,16 @@ class TestRecentCache:
 
     @pytest.mark.asyncio
     async def test_a_large_node_is_not_kept(self, ecode_config, monkeypatch):
-        """A whole title is megabytes; it must not sit in memory."""
+        """Past the limit of both pools, a node must not sit in memory."""
         monkeypatch.setattr(ecode_mod, "RECENT_CACHE_ENTRY_CHARS", 50)
+        monkeypatch.setattr(ecode_mod, "LARGE_CACHE_ENTRY_CHARS", 50)
         p = _plugin(ecode_config, [_json(SECTION), _json(SECTION)])
         await p.execute_tool("get_section", {"guid": "49422044"})
         await p.execute_tool("get_section", {"guid": "49422044"})
 
         assert p.client.get.await_count == 2
         assert ecode_mod._RECENT_CACHE == {}
+        assert ecode_mod._LARGE_CACHE == {}
 
     @pytest.mark.asyncio
     async def test_oldest_entries_go_when_the_total_is_reached(

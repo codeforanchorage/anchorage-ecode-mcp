@@ -26,9 +26,9 @@ lambda_reserved_concurrency = 30
 # WAF per-IP rate limit (rolling 5-minute window). The MCP tools are
 # conversational, so 1 rps sustained per IP (~300/5min) is plenty for
 # real users and tight enough to slow scrapers and denial-of-wallet probes.
-# Raised to 2000 on 2026-11-13: Claude.ai connector traffic arrives from
-# Anthropic's egress IPs, so many users share one per-IP counter.
-waf_rate_limit_per_5min = 2000
+# Claude.ai connector traffic arrives spread over many egress IPs, so no
+# single address needs more.
+waf_rate_limit_per_5min = 300
 
 # GIS/M365-Copilot leftover; the eCode server only serves the public /mcp
 # route, so the extra API-key-gated /mcp-gcc route is disabled.
@@ -36,7 +36,7 @@ enable_gcc_route = false
 
 # Use the fleet-wide WAF instead of a dedicated ACL for this MCP. A dedicated
 # ACL costs ~$8/mo in fixed AWS charges regardless of traffic; the shared ACL
-# keeps this MCP's 2000/5min limit as its own counter, aggregated on
+# keeps this MCP's 300/5min limit as its own counter, aggregated on
 # (IP, Host) so it stays independent of the other MCPs sharing that limit.
 #
 # The effective limit now lives in mcp-stats' `fleet_waf_members` under the key

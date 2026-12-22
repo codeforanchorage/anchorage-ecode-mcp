@@ -579,7 +579,8 @@ The table of contents and library metadata are cached in the Lambda process
 between requests for an hour. Search pages, section text and structure
 nodes are cached for five minutes, so a repeated search or a re-read of a
 section in the same conversation usually costs no upstream request; an
-amended section can read stale for up to five minutes.
+amended section can read stale for up to five minutes. Extracted PDF pages
+are kept for an hour. One tool call sends eCode360 at most 30 requests.
 `get_customer_info` reports the date the published code was last updated,
 and `get_section` / `get_sections` repeat it on every result as
 `code_last_updated`. It is the date of the whole code, not of the section:

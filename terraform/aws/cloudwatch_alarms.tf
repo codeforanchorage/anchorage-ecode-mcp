@@ -157,6 +157,74 @@ resource "aws_cloudwatch_metric_alarm" "upstream_auth" {
   depends_on = [aws_cloudwatch_log_metric_filter.upstream_auth]
 }
 
+###############################################################################
+# Volume.
+#
+# A flood of quick, successful calls trips none of the other alarms. These two
+# watch how much is asked of this server, and how much this server asks of
+# eCode360 on its licensed key. Requests the WAF or the gateway refuse are
+# counted by the `mcp-post-4xx` alarm in the mcp-stats repo.
+#
+# request_volume sits below what ONE address may send under the WAF limit
+# (300 in 5 minutes). upstream_requests counts the HTTP client's own log line
+# for each API request; tests/test_ecode_abuse_limits.py checks the pattern.
+###############################################################################
+
+resource "aws_cloudwatch_metric_alarm" "request_volume" {
+  count = local.alarms_enabled ? 1 : 0
+
+  alarm_name          = "${local.lambda_name}-request-volume"
+  alarm_description   = "Far more requests than usual are reaching the server. Check the API Gateway access log for who is sending them."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Invocations"
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 250
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    FunctionName = aws_lambda_function.mcp_server.function_name
+  }
+
+  alarm_actions = local.alarm_actions
+  ok_actions    = local.alarm_actions
+}
+
+resource "aws_cloudwatch_log_metric_filter" "upstream_requests" {
+  name           = "${local.lambda_name}-upstream-requests"
+  log_group_name = aws_cloudwatch_log_group.lambda_logs.name
+  pattern        = "\"HTTP Request: GET https://api.ecode360.com\""
+
+  metric_transformation {
+    name          = "${local.lambda_name}-upstream-requests"
+    namespace     = "MCPServer/Tools"
+    value         = "1"
+    default_value = "0"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "upstream_requests" {
+  count = local.alarms_enabled ? 1 : 0
+
+  alarm_name          = "${local.lambda_name}-upstream-requests"
+  alarm_description   = "The server is sending eCode360 far more requests than usual on its licensed API key. Check the API Gateway access log for who is causing them."
+  namespace           = "MCPServer/Tools"
+  metric_name         = "${local.lambda_name}-upstream-requests"
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 500
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+
+  alarm_actions = local.alarm_actions
+  ok_actions    = local.alarm_actions
+
+  depends_on = [aws_cloudwatch_log_metric_filter.upstream_requests]
+}
+
 resource "aws_cloudwatch_log_metric_filter" "tool_errors" {
   name           = "${local.lambda_name}-tool-errors"
   log_group_name = aws_cloudwatch_log_group.lambda_logs.name

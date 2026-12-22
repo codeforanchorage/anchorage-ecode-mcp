@@ -143,7 +143,9 @@ CPU-bound, which is why the function runs at 1024 MB while using about 150 MB.
   tool call is still an HTTP 200: `upstream-auth` fires when eCode360 refuses
   the server's API key even once (a wrong or revoked key, or a short fault at
   the publisher), and `tool-errors` fires on five failed tool calls in 15
-  minutes.
+  minutes. Two watch volume over five minutes: `request-volume` (250 requests
+  reaching the Lambda) and `upstream-requests` (500 requests sent to
+  eCode360). A burst of testing can set either off.
 
 ```bash
 aws logs tail /aws/lambda/anchorage-ecode-mcp-prod --follow

@@ -720,6 +720,20 @@ try:
 except Exception as e:
     check("read_attachment: a non-eCode360 url is refused", False, repr(e))
 
+# An attachment's id changes when its page is republished; eCode360 then
+# redirects the old address to a sign-in page.
+try:
+    r = call_tool("read_attachment", {
+        "url": "https://live.ecode360.com/attachment/339626/AN6998-CHAb%20"
+               "Commission%20Commentary%20on%20Anchorage%20Municipal%20"
+               "Charter.pdf"})
+    text = r["result"]["content"][0]["text"]
+    check("read_attachment: an outdated link says to take the current one",
+          r["result"].get("isError") is True and "current" in text, text[:120])
+except Exception as e:
+    check("read_attachment: an outdated link says to take the current one",
+          False, repr(e))
+
 
 # ── 7c. definitions: a defined term, and a term with no definition ────────
 

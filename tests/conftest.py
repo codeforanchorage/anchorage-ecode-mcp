@@ -37,13 +37,17 @@ def clear_ecode_static_cache():
 
     ecode_plugin._STATIC_CACHE.clear()
     ecode_plugin._RECENT_CACHE.clear()
+    ecode_plugin._LARGE_CACHE.clear()
     ecode_plugin._RECENT_INFLIGHT.clear()
+    ecode_plugin._ATTACHMENT_PAGES_CACHE.clear()
     try:
         yield
     finally:
         ecode_plugin._STATIC_CACHE.clear()
         ecode_plugin._RECENT_CACHE.clear()
+        ecode_plugin._LARGE_CACHE.clear()
         ecode_plugin._RECENT_INFLIGHT.clear()
+        ecode_plugin._ATTACHMENT_PAGES_CACHE.clear()
 
 
 @pytest.fixture(autouse=True)
